@@ -408,8 +408,7 @@ class Settings(BaseSettings):
         description=(
             "List of modifier plugin configs. Each entry is an object "
             "{ plugin = <plugin>, instance_name = <optional> }. "
-            "Note that only a single modifier can currently be applied, "
-            "and this list must contain exactly one entry."
+            "Hook-based modifiers execute in list order."
         ),
     )
 

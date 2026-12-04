@@ -43,7 +43,7 @@ from .system import (
 )
 
 if TYPE_CHECKING:
-    from .modifier import Modifier
+    from .modifier import ModifierStack
 
 
 T = TypeVar("T")
@@ -343,7 +343,7 @@ def batchify(items: list[T], batch_size: int) -> list[list[T]]:
 
 def get_readme_intro(
     settings: Settings,
-    modifier: Modifier[Any],
+    modifier: ModifierStack,
     trial: Trial | FrozenTrial,
     contains_reproducibility_information: bool,
 ) -> str:

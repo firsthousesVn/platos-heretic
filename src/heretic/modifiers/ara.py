@@ -22,6 +22,7 @@ from torch import Tensor
 from torch.optim import LBFGS
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
+from heretic.hooks import AddAdapter
 from heretic.modifier import Context, Modifier, Serializable
 from heretic.utils import format_dataset_specification, print
 
@@ -161,6 +162,7 @@ def ara_loss(
 
 
 class ARA(Modifier[Parameters]):
+    supports_hooks = True
     settings: Settings
 
     @property
@@ -201,9 +203,9 @@ class ARA(Modifier[Parameters]):
 
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
-        model.apply_lora(self.settings.lora_rank)
+        self.configure_adapter(model, self.settings.lora_rank)
 
-    def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
+    def suggest_layer_range(self, ctx: Context, trial: Trial) -> tuple[int, int]:
         layer_count = len(ctx.get_model().get_layers())
 
         start_layer_index = trial.suggest_int(
@@ -218,6 +220,10 @@ class ARA(Modifier[Parameters]):
             layer_count // 2 + 1,
             layer_count,
         )
+        return start_layer_index, end_layer_index
+
+    def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
+        start_layer_index, end_layer_index = self.suggest_layer_range(ctx, trial)
         preserve_good_behavior_weight = trial.suggest_float(
             "preserve_good_behavior_weight",
             0.0,
@@ -251,6 +257,19 @@ class ARA(Modifier[Parameters]):
             neighbor_count=neighbor_count,
         )
 
+    def initialize_lora_a(
+        self,
+        lora_a: Tensor,
+        base_weight: Tensor,
+        layer_index: int,
+        generator: torch.Generator,
+    ) -> Tensor:
+        # Match PEFT's initialization while keeping A independent of the global RNG.
+        initial_a = torch.empty(lora_a.shape)
+        return torch.nn.init.kaiming_uniform_(
+            initial_a, a=math.sqrt(5), generator=generator
+        )
+
     def modify_model(self, ctx: Context, parameters: Parameters) -> None:
         model = ctx.get_model()
 
@@ -269,11 +288,12 @@ class ARA(Modifier[Parameters]):
                     module = cast(Linear, module)
 
                     # We need the base weight in float32 to compute the effective weight.
-                    base_weight = cast(Tensor, module.base_layer.weight)
+                    base = module if self.runtime is not None else module.base_layer
+                    base_weight = cast(Tensor, base.weight)
                     quant_state = getattr(base_weight, "quant_state", None)
 
                     if quant_state is None:
-                        W_base = base_weight.to(torch.float32)
+                        W_base = base_weight.detach().to(torch.float32)
                     else:
                         # Use the original dequantization logic from bitsandbytes.
                         W_base = BNB_F.dequantize_4bit(
@@ -289,19 +309,23 @@ class ARA(Modifier[Parameters]):
                     )
 
                     # We optimize the LoRA weights A and B.
-                    lora_A = cast(Tensor, module.lora_A["default"].weight)
-                    lora_B = cast(Tensor, module.lora_B["default"].weight)
+                    if self.runtime is None:
+                        lora_A = cast(Tensor, module.lora_A["default"].weight)
+                        lora_B = cast(Tensor, module.lora_B["default"].weight)
+                    else:
+                        lora_A = W_base.new_zeros(
+                            (self.adapter_rank, W_base.size(1)), requires_grad=True
+                        )
+                        lora_B = W_base.new_zeros(
+                            (W_base.size(0), self.adapter_rank), requires_grad=True
+                        )
 
-                    # Initialize A the same way PEFT does, but deterministically. See
-                    # https://github.com/huggingface/peft/blob/v0.21.2/src/peft/tuners/lora/layer.py#L338
-                    initial_A = torch.empty(lora_A.shape)
-                    torch.nn.init.kaiming_uniform_(
-                        initial_A,
-                        a=math.sqrt(5),
-                        generator=generator,
-                    )
                     with torch.no_grad():
-                        lora_A.copy_(initial_A)
+                        lora_A.copy_(
+                            self.initialize_lora_a(
+                                lora_A, W_base, layer_index, generator
+                            )
+                        )
 
                     # Move I/O tensors to the device of the adapter weights.
                     good_input, good_output = self.good_module_io[layer_index][
@@ -327,7 +351,7 @@ class ARA(Modifier[Parameters]):
                     # ARA only modifies the weight. If the module has a bias, the
                     # captured output includes it, so add it back to the modified output
                     # (after row normalization, which must not rescale the bias).
-                    bias = cast(Tensor | None, module.base_layer.bias)
+                    bias = cast(Tensor | None, base.bias)
                     if bias is not None:
                         bias = bias.detach().float().to(lora_A.device)
 
@@ -388,6 +412,10 @@ class ARA(Modifier[Parameters]):
                     # per processed weight) and can easily consume tens of GB of VRAM,
                     # causing out-of-memory errors during the subsequent evaluation.
                     optimizer.zero_grad(set_to_none=True)
+                    if self.runtime is not None:
+                        self.runtime.add(
+                            module, AddAdapter(lora_A.detach(), lora_B.detach())
+                        )
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()

@@ -44,6 +44,22 @@ def get_model_class(
         return AutoModelForCausalLM
 
 
+def get_quantization_config(
+    method: QuantizationMethod, dtype: str
+) -> BitsAndBytesConfig | None:
+    if method != QuantizationMethod.BNB_4BIT:
+        return None
+
+    return BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_compute_dtype=torch.bfloat16
+        if dtype == "auto"
+        else getattr(torch, dtype),
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+    )
+
+
 def check_model_resident(model: PreTrainedModel | PeftModel) -> None:
     """
     Ensure that all of the model's weights are resident in memory.
@@ -275,7 +291,7 @@ class Model:
         for component, count in all_components.items():
             print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
 
-    def apply_lora(self, lora_rank: int):
+    def apply_lora(self, lora_rank: int, layer_indices: list[int] | None = None):
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PreTrainedModel)
 
@@ -291,7 +307,9 @@ class Model:
             for module_name, module in self.model.named_modules()
         }
 
-        for layer_index in range(len(self.get_layers())):
+        for layer_index in (
+            range(len(self.get_layers())) if layer_indices is None else layer_indices
+        ):
             for modules in self.get_layer_modules(layer_index).values():
                 for module in modules:
                     full_name = module_id_to_full_name.get(id(module))
@@ -334,20 +352,7 @@ class Model:
         Returns:
             BitsAndBytesConfig or None
         """
-        if self.settings.quantization == QuantizationMethod.BNB_4BIT:
-            # BitsAndBytesConfig expects a torch.dtype, not a string.
-            if dtype == "auto":
-                compute_dtype = torch.bfloat16
-            else:
-                compute_dtype = getattr(torch, dtype)
-
-            return BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_compute_dtype=compute_dtype,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
-            )
-        return None
+        return get_quantization_config(self.settings.quantization, dtype)
 
     def get_merged_model(self) -> PreTrainedModel:
         # Guard against calling this method at the wrong time.

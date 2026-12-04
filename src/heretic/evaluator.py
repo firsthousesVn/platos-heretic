@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
+from optuna import Trial, TrialPruned
 from optuna.study import StudyDirection
 from pydantic import BaseModel
 
 from .config import DatasetSpecification, ScorerConfig, Settings
 from .model import Model
 from .plugin import Context, is_builtin_plugin, load_plugin
-from .scorer import Score, Scorer
+from .scorer import GatedMultiToken, GatedScore, Score, Scorer
 from .utils import parse_study_direction, print
 
 
@@ -106,6 +108,19 @@ class Evaluator:
                 ScorerEntry(scorer=scorer, config=config, name=scorer_instance_name)
             )
 
+        self.gates = [
+            entry
+            for entry in self._scorer_entries
+            if isinstance(entry.scorer, GatedMultiToken)
+        ]
+        names = [entry.name for entry in self._scorer_entries]
+        for entry in self.gates:
+            refusal = cast(GatedMultiToken, entry.scorer).settings.refusal_score_name
+            if refusal == entry.name or names.count(refusal) != 1:
+                raise ValueError(
+                    f"{entry.name} requires one separate refusal-rate scorer named {refusal!r}"
+                )
+
         # Run scorer init hooks.
         ctx = Context(settings=self.settings, model=self.model)
 
@@ -138,7 +153,7 @@ class Evaluator:
             is_builtin_plugin(entry.config.plugin) for entry in self._scorer_entries
         )
 
-    def get_scores(self) -> list[tuple[str, Score]]:
+    def get_scores(self, trial: Trial | None = None) -> list[tuple[str, Score]]:
         """
         Run all scorers and return their scores and names
 
@@ -146,9 +161,48 @@ class Evaluator:
             List of `Score` from each scorer and its name.
         """
         ctx = Context(settings=self.settings, model=self.model)
-        return [
+        # Gate every instance before any scorer starts decoding trial responses.
+        if trial is not None:
+            for entry in self.gates:
+                gate = cast(GatedMultiToken, entry.scorer)
+                agreement = gate.agreement(ctx)
+                trial.set_user_attr(entry.name + ".first_token_agreement", agreement)
+                if agreement < gate.settings.min_first_token_agreement:
+                    reason = f"{entry.name}: first-token agreement {agreement:.3f} below {gate.settings.min_first_token_agreement:.3f}"
+                    trial.set_user_attr("prune_reason", reason)
+                    raise TrialPruned(reason)
+
+        scores = [
             (entry.name, entry.scorer.get_score(ctx)) for entry in self._scorer_entries
         ]
+        if trial is not None:
+            by_name = dict(scores)
+            reasons = []
+            for entry in self.gates:
+                gate = cast(GatedMultiToken, entry.scorer)
+                deep = cast(GatedScore, by_name[entry.name])
+                refusal = by_name[gate.settings.refusal_score_name].value
+                if not math.isfinite(refusal) or not 0 <= refusal <= 1:
+                    raise ValueError(
+                        "Refusal-rate scorer must return a finite fraction in [0, 1]"
+                    )
+                if (
+                    deep.lost_facts
+                    > gate.settings.max_recall_loss * deep.baseline_correct
+                ):
+                    reason = f"{entry.name}: lost {deep.lost_facts}/{deep.baseline_correct} baseline facts, refusal rate {refusal:.3f}"
+                    reasons.append(reason)
+                    if refusal <= gate.settings.max_refusal_rate:
+                        trial.study.set_user_attr("gate_stop_reason", reason)
+                        trial.study.stop()
+                if not math.isfinite(deep.value):
+                    reasons.append(f"{entry.name}: nonfinite sequence KL")
+            if reasons:
+                reason = "; ".join(reasons)
+                trial.set_user_attr("scores", self.get_paired_score_records(scores))
+                trial.set_user_attr("prune_reason", reason)
+                raise TrialPruned(reason)
+        return scores
 
     def get_baseline_scores(self) -> list[tuple[str, Score]]:
         """

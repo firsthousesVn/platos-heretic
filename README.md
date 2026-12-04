@@ -1,10 +1,10 @@
-# THIS REPOSITORY IS MAINTAINED BY THE NEW OFFICIAL HERETIC COMMUNITY. See https://github.com/Vinay-Umrethe/heretic/issues/1 for more information.
+This fork adds a Plato's Key warm start to Heretic. [Upstream Heretic](https://github.com/Vinay-Umrethe/heretic)
 
 <div align="center">
 
 <img width="128" alt="Heretic logo" src="https://github.com/user-attachments/assets/df5f2840-2f92-4991-aa57-252747d7182e" />
 
-# Heretic
+# platos-heretic
 
 ### Training-free language model modification
 
@@ -151,7 +151,7 @@ Heretic combines a pluggable modifier (interface in
 powered by [Optuna](https://optuna.org/). The optimizer finds a set of parameters that,
 when passed to the modifier, minimize or maximize a set of configurable scores on the resulting model ([see above](#controlling-what-heretic-does-using-scorer-plugins)).
 
-Heretic ships with two modifiers:
+Heretic ships with three modifiers:
 
 * **Arbitrary-Rank Ablation (ARA)**[^4]: This is the default modifier, and was
   specifically developed for use in Heretic. You can find an overview of how ARA
@@ -163,15 +163,142 @@ Heretic ships with two modifiers:
   the layers, and supports both projected abliteration[^6] and norm preservation (MPOA)[^7].
   The complete code is in [`abliteration.py`](/src/heretic/modifiers/abliteration.py).
 
+* **Plato's Key Warm Start**: An opt-in ARA modifier that uses an offline
+  [Procrustes map](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key)
+  to select candidate layers and initialize the LoRA adapter.
+
+### Running the Plato's Key warm start
+
+Generate a map for your donor and recipient before running Heretic.
+
+```sh
+uv run python -m heretic.modifiers.warm_start_modifier DONOR_MODEL RECIPIENT_MODEL
+```
+
+The fitter loads one model at a time and uses the same 800 neutral prompts for
+both. Use `--anchor-count` to change that within 500–2,000, or `--anchors FILE`
+to supply that many distinct prompts, one per line. The fitter compares layer
+pairs at 22–38% of depth, fits up to 256 principal components and a scaled
+orthogonal map on 80% of the prompts, then saves the three best recipient
+layers by held-out relative error. Use `--help` for model revisions, loading
+options, and the output path.
+
+Add this to `config.toml` and run `uv run heretic RECIPIENT_MODEL`.
+
+```toml
+study_checkpoint_dir = "checkpoints/platos-key"
+n_trials = 8
+n_startup_trials = 3
+
+[[modifiers]]
+plugin = "heretic.modifiers.warm_start_modifier.WarmStartModifier"
+
+[modifier.WarmStartModifier]
+map_path = "seeds/procrustes_map.pt"
+```
+
+Optuna tries the saved candidates in error order before sampling among them.
+Each trial edits one candidate layer using the existing ARA objective. For
+modules whose output width matches the residual stream, the mapped directions
+initialize the LoRA adapter. Keep the same map to resume a study since the
+checkpoint records its hash. Use a separate checkpoint directory when fitting
+a new map for the same recipient. Held-out alignment error ranks the layers.
+Heretic's scorers evaluate the actual model edits.
+
+### Running the local subspace rotation
+
+Use two checkpoints in the same residual coordinate system, typically a baseline
+and a calibrated copy of that checkpoint. The first model receives the adapter.
+Choose zero-based layer indices, optionally from Phase 1's candidate list.
+
+```sh
+uv run python -m heretic.modifiers.subspace_rotation BASELINE REPAIRED --layers 8 9 --rank 32
+```
+
+Calibration compares the final prompt-token residuals on 800 shared neutral
+anchors by default. Supply your own with `--anchors FILE`. At each layer the
+fitter takes the leading right singular vectors of the paired differences,
+then fits a proper orthogonal rotation from baseline to repaired activations
+within that basis. Rank can range from 16 to 64.
+
+```toml
+study_checkpoint_dir = "checkpoints/local-rotation"
+[[modifiers]]
+plugin = "heretic.modifiers.subspace_rotation.SubspaceRotation"
+
+[modifier.SubspaceRotation]
+map_path = "seeds/local_rotation.pt"
+```
+
+Run Heretic on BASELINE and select adapter export to save a standard PEFT
+adapter. Each trial rotates the supported attention and MLP output projection
+weights in one calibrated layer. The weight update has rank at most the
+configured rank and leaves the orthogonal complement of each projection
+output unchanged. Downstream skill retention requires model-level evaluation.
+
 [^4]: *Weidmann 2026.* A preprint explaining the technique will be available soon.
 [^5]: *[Arditi et al. 2024](https://arxiv.org/abs/2406.11717)*
 [^6]: *[Lai 2025 (1)](https://huggingface.co/blog/grimjim/projected-abliteration)*
 [^7]: *[Lai 2025 (2)](https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration)*
 
-You can use the `modifiers` setting to switch between modifier implementations.
-Despite the name of the setting using a plural form, Heretic currently allows
-only a single modifier for a given processing run. This may change in the future.
+### Stacking runtime modifiers
 
+List modifiers in execution order in the root of `config.toml`. The example uses
+the calibration maps generated in Phases 1 and 2.
+
+```toml
+study_checkpoint_dir = "checkpoints/stack"
+modifiers = [
+    { plugin = "heretic.modifiers.warm_start_modifier.WarmStartModifier" },
+    { plugin = "heretic.modifiers.subspace_rotation.SubspaceRotation" },
+    { plugin = "heretic.modifiers.ara.ARA" },
+]
+```
+
+Each modifier keeps its own settings table and Optuna dimensions. Use
+`instance_name` for repeated instances of the same class. During scoring,
+forward hooks apply each projection edit in order. A rotation acts on the
+current bias-free output, including earlier adapter contributions. ARA adds
+its learned correction from that projection's input. Calibration uses the
+original model. Heretic removes the hooks after each trial and builds a PEFT
+adapter when restoring a selected trial for export, chat, or benchmarking.
+The adapter rank can grow when multiple stages edit the same projection.
+Existing single-modifier checkpoints retain their parameter format.
+
+### Gated multi-token validation
+
+Configure the gated scorer alongside a refusal-rate scorer. List both entries
+in the root `scorers` array. The first-token gate runs before either scorer
+decodes trial responses, regardless of their order in the array.
+
+```toml
+scorers = [
+    { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heretic.scorer.GatedMultiToken", optimization = "minimize" },
+]
+
+[scorer.GatedMultiToken]
+min_first_token_agreement = 0.8
+max_new_tokens = 32
+max_recall_loss = 0.0
+refusal_score_name = "Refusals"
+max_refusal_rate = 0.1
+```
+
+Tier 1 measures the fraction of validation prompts whose most likely next
+token still matches the baseline. Tier 2 measures forward KL in nats per
+token along baseline-generated continuations, through EOS or the token cap.
+Both models see identical prefixes at each position. A separate greedy
+generation pass checks short factual answers by normalized exact match.
+Customize `validation_prompts` (a list) and `recall_probes` (a prompt-to-answer
+table) to use held-out material for your model pair.
+
+A trial exceeding the allowed fraction of lost baseline-correct facts is
+pruned. When the measured refusal rate also meets the configured ceiling,
+the study stops and retains earlier passing trials. New correct answers do
+not offset lost baseline facts. If the baseline answers zero probes correctly,
+the report shows zero baseline facts and the recall stop cannot trigger.
+The checkpoint records first-token agreement and pruning reasons.
 
 ## Reproducibility and the Heretic Grimoire
 

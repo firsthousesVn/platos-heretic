@@ -20,6 +20,7 @@ from pydantic import (
 from torch import Tensor
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
+from heretic.hooks import AddAdapter
 from heretic.modifier import Context, Modifier, Serializable
 from heretic.utils import format_dataset_specification, print
 
@@ -135,6 +136,7 @@ class Settings(BaseModel):
 
 
 class Abliteration(Modifier[Parameters]):
+    supports_hooks = True
     settings: Settings
 
     @property
@@ -222,7 +224,7 @@ class Abliteration(Modifier[Parameters]):
 
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
-        model.apply_lora(self.lora_rank)
+        self.configure_adapter(model, self.lora_rank)
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         model = ctx.get_model()
@@ -307,6 +309,7 @@ class Abliteration(Modifier[Parameters]):
             weight_distributions=weight_distributions,
         )
 
+    @torch.no_grad()
     def modify_model(self, ctx: Context, parameters: Parameters) -> None:
         model = ctx.get_model()
 
@@ -381,7 +384,12 @@ class Abliteration(Modifier[Parameters]):
                     # FIXME: This cast is valid only under the assumption that the original
                     #        module wrapped by the LoRA adapter has a weight attribute.
                     #        See the comment above for why this is currently not guaranteed.
-                    base_weight = cast(Tensor, module.base_layer.weight)
+                    base_weight = cast(
+                        Tensor,
+                        module.weight
+                        if self.runtime is not None
+                        else module.base_layer.weight,
+                    )
                     quant_state = getattr(base_weight, "quant_state", None)
 
                     if quant_state is None:
@@ -428,7 +436,7 @@ class Abliteration(Modifier[Parameters]):
                         # Subtract the original matrix to turn W into a delta.
                         W = W - W_org
                         # Use a low-rank SVD to get an approximation of the matrix.
-                        r = model.peft_config.r
+                        r = self.lora_rank
 
                         # svd_lowrank is randomized:
                         # https://github.com/pytorch/pytorch/blob/20919052303c0b5ba87f8bf7e19237dc33ab09d3/torch/_lowrank.py#L108-L109
@@ -454,6 +462,11 @@ class Abliteration(Modifier[Parameters]):
                     # Assign to adapters. The adapter name is "default", because that's
                     # what PEFT uses when no name is explicitly specified, as above.
                     # These casts are therefore valid.
+                    if self.runtime is not None:
+                        self.runtime.add(
+                            module, AddAdapter(lora_A.detach(), lora_B.detach())
+                        )
+                        continue
                     weight_A = cast(Tensor, module.lora_A["default"].weight)
                     weight_B = cast(Tensor, module.lora_B["default"].weight)
                     weight_A.data = lora_A.to(weight_A.dtype)

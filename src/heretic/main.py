@@ -89,7 +89,7 @@ from .config import (
 )
 from .evaluator import Evaluator
 from .model import Model, get_model_class
-from .modifier import load_and_init_modifiers
+from .modifier import ModifierStack, load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
 from .reproduce import (
     check_environment,
@@ -657,11 +657,8 @@ def run():
     print("Loading and initializing modifiers...")
     modifier_entries = load_and_init_modifiers(settings, model)
 
-    # `load_and_init_modifiers` currently guarantees that the returned list has exactly one element.
-    # This may change in the future when support for multiple modifiers is implemented.
-    modifier_entry = modifier_entries[0]
-    modifier = modifier_entry.modifier
-    modifier_name = modifier_entry.name
+    modifier = ModifierStack(modifier_entries)
+    modifier_name = modifier.modifier_name
 
     def write_plugin_settings_to_config() -> None:
         # Plugins may mutate their settings at any time (e.g. pinning dataset
@@ -670,10 +667,10 @@ def run():
         # every serialization of the settings object, to ensure that the
         # serialized settings reflect the exact configuration that was used.
         evaluator.write_settings_to_config()
-        modifier.write_settings_to_config(
-            "modifier",
-            modifier_entry.config.instance_name,
-        )
+        for entry in modifier_entries:
+            entry.modifier.write_settings_to_config(
+                "modifier", entry.config.instance_name
+            )
 
     # Clear cache before starting the optimization study.
     # This should free up memory from temporary objects created while initializing modifiers.
@@ -689,8 +686,8 @@ def run():
         trial.set_user_attr("index", trial_index)
 
         ctx = Context(settings=settings, model=model)
-        parameters = modifier.suggest_parameters(ctx, trial)
-        trial.set_user_attr("parameters", parameters.to_dict())
+        parameters = modifier.suggest(ctx, trial)
+        trial.set_user_attr("parameters", parameters)
 
         print()
         print(
@@ -699,12 +696,10 @@ def run():
         print("* Parameters:")
         for name, value in modifier.render_trial_parameters(trial).items():
             print(f"  * {name} = [bold]{value}[/]")
-        print("* Resetting model...")
-        modifier.reset_model(ctx)
         print(f"* Modifying model using {modifier_name}...")
-        modifier.modify_model(ctx, parameters)
+        modifier.apply(ctx, parameters)
         print("* Evaluating...")
-        scores = evaluator.get_scores()
+        scores = evaluator.get_scores(trial)
         objective_values = evaluator.get_objective_values(scores)
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
@@ -734,6 +729,8 @@ def run():
             # Stop the study gracefully on Ctrl+C.
             trial.study.stop()
             raise TrialPruned()
+        finally:
+            modifier.clear()
 
     # Derive objective info from the configured scorers.
     objective_names = evaluator.get_objective_names()
@@ -757,23 +754,32 @@ def run():
         study.set_user_attr("settings", settings.model_dump_json())
         study.set_user_attr("finished", False)
 
-        start_index = trial_index = len(study.trials)
+        def trials_started() -> int:
+            return sum(
+                trial.state != TrialState.WAITING
+                for trial in study.get_trials(deepcopy=False)
+            )
+
+        start_index = trial_index = trials_started()
         if start_index > 0:
             print()
             print("Resuming existing study.")
 
         try:
-            study.optimize(
-                objective_wrapper,
-                n_trials=settings.n_trials - len(study.trials),
-            )
+            if not study.user_attrs.get("gate_stop_reason"):
+                modifier.prepare_study(study, settings.n_trials)
+                study.optimize(
+                    objective_wrapper, n_trials=settings.n_trials - trials_started()
+                )
         except KeyboardInterrupt:
             # This additional handler takes care of the small chance that KeyboardInterrupt
             # is raised just between trials, which wouldn't be caught by the handler
             # defined in objective_wrapper above.
             pass
 
-        if len(study.trials) == settings.n_trials:
+        if trials_started() == settings.n_trials or study.user_attrs.get(
+            "gate_stop_reason"
+        ):
             study.set_user_attr("finished", True)
 
     trial_loop_active = True
@@ -786,7 +792,14 @@ def run():
             completed_trials = [
                 t for t in study.trials if t.state == TrialState.COMPLETE
             ]
+            if study.user_attrs.get("gate_stop_reason"):
+                print(f"Search stopped: {study.user_attrs['gate_stop_reason']}")
             if not completed_trials:
+                if any(t.user_attrs.get("prune_reason") for t in study.trials):
+                    print(
+                        "No trial passed validation. Pruning reasons are recorded in the study checkpoint."
+                    )
+                    return
                 raise KeyboardInterrupt
 
             # Best trials isn't sorted, so sort by all the scores in non-decreasing order.
@@ -913,20 +926,24 @@ def run():
                     if n_additional_trials == 0:
                         continue
 
-                    settings.n_trials = len(study.trials) + n_additional_trials
+                    study.set_user_attr("gate_stop_reason", None)
+                    settings.n_trials = trials_started() + n_additional_trials
                     write_plugin_settings_to_config()
                     study.set_user_attr("settings", settings.model_dump_json())
                     study.set_user_attr("finished", False)
 
                     try:
+                        modifier.prepare_study(study, settings.n_trials)
                         study.optimize(
                             objective_wrapper,
-                            n_trials=settings.n_trials - len(study.trials),
+                            n_trials=settings.n_trials - trials_started(),
                         )
                     except KeyboardInterrupt:
                         pass
 
-                    if len(study.trials) == settings.n_trials:
+                    if trials_started() == settings.n_trials or study.user_attrs.get(
+                        "gate_stop_reason"
+                    ):
                         study.set_user_attr("finished", True)
 
                     break
@@ -990,15 +1007,12 @@ def run():
             # Per https://github.com/huggingface/peft/issues/868#issuecomment-1820642893
             # once a LoRA is merged it's expected to be empty. Provide a utility function
             # to restore the previous LoRA-ified state.
+            selected_parameters = trial.user_attrs["parameters"]
+
             def reset_trial_model():
                 ctx = Context(settings=settings, model=model)
-                print("* Resetting model...")
-                modifier.reset_model(ctx)
-                print(f"* Modifying model using {modifier_name}...")
-                parameters = modifier.parameters_class.from_dict(
-                    trial.user_attrs["parameters"]  # ty: ignore[unresolved-attribute]
-                )
-                modifier.modify_model(ctx, parameters)
+                print(f"* Restoring {modifier_name}...")
+                modifier.apply(ctx, selected_parameters, materialize=True)
 
             reset_trial_model()
 
@@ -1187,7 +1201,11 @@ def run():
                             # be resolved when reproducing).
                             dataset_specifications: list[DatasetSpecification] = [
                                 *evaluator.get_dataset_specifications(),
-                                *modifier.get_dataset_specifications(),
+                                *(
+                                    spec
+                                    for entry in modifier_entries
+                                    for spec in entry.modifier.get_dataset_specifications()
+                                ),
                             ]
                             is_reproducible = (
                                 is_hf_path(settings.model)
@@ -1197,8 +1215,11 @@ def run():
                                 )
                                 and evaluator.all_scorers_reproducible()
                                 and evaluator.all_scorers_builtin()
-                                and modifier.reproducible
-                                and is_builtin_plugin(modifier_entry.config.plugin)
+                                and all(
+                                    entry.modifier.reproducible
+                                    and is_builtin_plugin(entry.config.plugin)
+                                    for entry in modifier_entries
+                                )
                                 and not reproduction_mode
                             )
 
