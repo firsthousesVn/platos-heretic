@@ -402,7 +402,7 @@ def run_parity(run: dict, name: str, dtype: str) -> None:
     row = {"variant": name, "dtype": dtype, "params_source": source, "params": json.dumps(params, default=str), **info,
            "gpu": torch.cuda.get_device_name(),
            "pass_1e-3": float(info["parity_max_logit_diff"]) < 1e-3}
-    write_row(run, row, "parity.csv", ("variant", "dtype"))
+    write_row(run, row, "parity.csv", ("variant", "dtype", "params_source"))
     print(row)
 
 
