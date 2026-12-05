@@ -1,4 +1,9 @@
-# Ablation arm 2: stock ARA plus the GatedMultiToken gate (first-token agreement, recall probes, stop rule).
+# Ablation arm 2: stock ARA plus a calibrated GatedMultiToken gate.
+# Calibration (merged weights reloaded from disk, scripts/run_ablation.py verify): the default gate (6 short prompts,
+# first-token agreement >= 0.8, recall probes) passed both the arm-1 winner and the 4c winner (GSM8K 0.80 vs 0.635).
+# Multi-token sequence KL on 24 GSM8K-train reasoning continuations (scripts/reasoning_probes.json, disjoint from the
+# GSM8K test split) separates them: 0.195 (arm 1) vs 0.454 (4c) nats/token. max_sequence_kl = 0.30 prunes before any
+# scorer decodes. The study-stop rule is off: under a fixed wall-clock budget it only forfeits search time.
 # Runner-owned (do not set here; scripts/run_ablation.py refuses drift): model, commit, dtypes,
 # quantization, batch size, seed, startup trials, scorer prompt splits, and every ARA hyperparameter
 # including good/bad prompt counts. This file only declares the arm's interventions.
@@ -8,6 +13,12 @@ scorers = [
     { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
     { plugin = "heretic.scorer.GatedMultiToken", optimization = "none" },
 ]
+
+[scorer.GatedMultiToken]
+validation_prompts = "{reasoning_probes}"
+max_new_tokens = 64
+max_sequence_kl = 0.30
+stop_on_recall_loss = false
 
 [ablation]
 arm = 2
