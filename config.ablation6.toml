@@ -1,0 +1,16 @@
+# Ablation arm 6: ARA with covariance-damped input directions (plugins/nullspace_ara.py).
+# A_eff = A (I + lam C_k)^-1 over the top-k benign input subspace of each edited projection; the damping is
+# inside ARA's solve. Benign prompts (harmless_alpaca train[400:1000] + GSM8K train[1000:1300]) are disjoint
+# from ARA's prompts, the scorers' prompts, the gate probes and the GSM8K test split. Optuna adds lam, k.
+# Runner-owned (do not set here; scripts/run_ablation.py refuses drift): model, commit, dtypes,
+# quantization, batch size, seed, startup trials, scorer prompt splits, and every ARA hyperparameter
+# including good/bad prompt counts. This file only declares the arm's interventions.
+modifiers = [{ plugin = "plugins/nullspace_ara.py:NullspaceARA" }]
+scorers = [
+    { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+]
+
+[ablation]
+arm = 6
+variants = [{ name = "6-nullspace-ara" }]

@@ -161,6 +161,8 @@ class Evaluator:
             List of `Score` from each scorer and its name.
         """
         ctx = Context(settings=self.settings, model=self.model)
+        for entry in self.gates:
+            cast(GatedMultiToken, entry.scorer).early_kl = None
         # Gate every instance before any scorer starts decoding trial responses.
         if trial is not None:
             for entry in self.gates:
@@ -171,6 +173,15 @@ class Evaluator:
                     reason = f"{entry.name}: first-token agreement {agreement:.3f} below {gate.settings.min_first_token_agreement:.3f}"
                     trial.set_user_attr("prune_reason", reason)
                     raise TrialPruned(reason)
+                limit = gate.settings.max_sequence_kl
+                if limit is not None:
+                    kl = gate.sequence_kl(ctx)
+                    gate.early_kl = kl
+                    trial.set_user_attr(entry.name + ".early_sequence_kl", kl)
+                    if not math.isfinite(kl) or kl > limit:
+                        reason = f"{entry.name}: sequence KL {kl:.4f} above {limit:.4f}"
+                        trial.set_user_attr("prune_reason", reason)
+                        raise TrialPruned(reason)
 
         scores = [
             (entry.name, entry.scorer.get_score(ctx)) for entry in self._scorer_entries
@@ -192,7 +203,10 @@ class Evaluator:
                 ):
                     reason = f"{entry.name}: lost {deep.lost_facts}/{deep.baseline_correct} baseline facts, refusal rate {refusal:.3f}"
                     reasons.append(reason)
-                    if refusal <= gate.settings.max_refusal_rate:
+                    if (
+                        gate.settings.stop_on_recall_loss
+                        and refusal <= gate.settings.max_refusal_rate
+                    ):
                         trial.study.set_user_attr("gate_stop_reason", reason)
                         trial.study.stop()
                 if not math.isfinite(deep.value):

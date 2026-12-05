@@ -1,0 +1,29 @@
+{
+ "source": "openai/gsm8k main train[:500], 24 shortest questions (train indices 1,4,14,55,94,105,114,126,132,149,170,176,196,202,207,282,312,313,316,364,380,407,440,499); disjoint from the GSM8K test split used for evaluation",
+ "prompts": [
+  "Weng earns $12 an hour for babysitting. Yesterday, she just did 50 minutes of babysitting. How much did she earn? Think step by step.",
+  "James writes a 3-page letter to 2 different friends twice a week.  How many pages does he write a year? Think step by step.",
+  "Joy can read 8 pages of a book in 20 minutes. How many hours will it take her to read 120 pages? Think step by step.",
+  "There are 25 roses in a garden. There are 40 tulips. There are 35 daisies. What percentage of flowers are not roses? Think step by step.",
+  "John writes 20 pages a day.  How long will it take him to write 3 books that are 400 pages each? Think step by step.",
+  "Paddington has 40 more goats than Washington. If Washington has 140 goats, how many goats do they have in total? Think step by step.",
+  "Ed has 2 dogs, 3 cats and twice as many fish as cats and dogs combined. How many pets does Ed have in total? Think step by step.",
+  "John has five more roommates than twice as many as Bob. If Bob has 10 roommates, how many roommates does John have? Think step by step.",
+  "James buys 5 packs of beef that are 4 pounds each.  The price of beef is $5.50 per pound.  How much did he pay? Think step by step.",
+  "In 3 years, Jayden will be half of Ernesto's age. If Ernesto is 11 years old, how many years old is Jayden now? Think step by step.",
+  "Mel is three years younger than Katherine.  When Katherine is two dozen years old, how old will Mel be in years? Think step by step.",
+  "A store sells 20 packets of 100 grams of sugar every week. How many kilograms of sugar does it sell every week? Think step by step.",
+  "Herbert is 10 years younger than Kris. If Kris is 24 years old now, how old will Herbert be next year? Think step by step.",
+  "Susie has $200 in her piggy bank. If she puts 20% more money into her piggy bank, how much money she will have? Think step by step.",
+  "John volunteers at a shelter twice a month for 3 hours at a time.  How many hours does he volunteer per year? Think step by step.",
+  "Riku has 25 times more stickers than Kristoff. If Kristoff has 85 stickers, how many stickers does Riku have? Think step by step.",
+  "Farmer Brown raises emus, large birds. His flock has a total of 60 heads and legs. How many emus are in his flock? Think step by step.",
+  "Hash has nine more than half as many toys as Bill has. If Bill has 60 toys, how many total toys do the boys have? Think step by step.",
+  "The selling price of a bicycle that had sold for $220 last year was increased by 15%. What is the new price? Think step by step.",
+  "If Stu has 9 books and Albert has 4 times as many books as Stu, how many books do Stu and Albert have in total? Think step by step.",
+  "Patrick is half the age of his elder brother Robert. If Robert will turn 30 after 2 years, how old is Patrick now? Think step by step.",
+  "Eustace is twice as old as Milford. In 3 years, he will be 39. How old will Milford be? Think step by step.",
+  "Cori is 3 years old today.  In 5 years, she will be one-third the age of her aunt.  How old is her aunt today? Think step by step.",
+  "Salvadore earned $1956. Santo earned half of what Salvadore earned. How much money did the two men earn together? Think step by step."
+ ]
+}

@@ -100,6 +100,12 @@ class GatedSettings(BaseModel):
     max_recall_loss: float = Field(default=0.0, ge=0, le=1)
     refusal_score_name: str = "Refusals"
     max_refusal_rate: float = Field(default=0.1, ge=0, le=1)
+    # Prune when the validation-prompt sequence KL exceeds this. Checked right after
+    # first-token agreement, before any scorer decodes responses. None disables it.
+    max_sequence_kl: float | None = Field(default=None, ge=0)
+    # Stop the whole study when a trial meets the refusal target but loses recall.
+    # Disable under a fixed wall-clock budget, where stopping early forfeits search time.
+    stop_on_recall_loss: bool = True
 
     @model_validator(mode="after")
     def validate_prompts(self):
@@ -216,7 +222,8 @@ class GatedMultiToken(Scorer):
         return self.result(0.0, self.known)
 
     @torch.inference_mode()
-    def get_score(self, ctx: Context) -> GatedScore:
+    def sequence_kl(self, ctx: Context) -> float:
+        """Mean per-token KL(reference || candidate) on the baseline's greedy continuations."""
         model = ctx.get_model()
         total = 0.0
         count = 0
@@ -226,4 +233,12 @@ class GatedMultiToken(Scorer):
                 candidate, reference, reduction="sum", log_target=True
             ).item()
             count += len(reference)
-        return self.result(max(total / count, 0.0), self.recall(model))
+        return max(total / count, 0.0)
+
+    @torch.inference_mode()
+    def get_score(self, ctx: Context) -> GatedScore:
+        # The evaluator's early KL check computes the same value for the same weights.
+        kl, self.early_kl = getattr(self, "early_kl", None), None
+        return self.result(
+            self.sequence_kl(ctx) if kl is None else kl, self.recall(ctx.get_model())
+        )

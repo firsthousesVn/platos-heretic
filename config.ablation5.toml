@@ -10,7 +10,7 @@ scorers = [
 
 [ablation]
 arm = 5
-requires_damping = true
+blocked = "damped rotation plugin not wired yet"
 variants = [
     { name = "5a-rotation", modifiers = [{ plugin = "heretic.modifiers.subspace_rotation.SubspaceRotation" }] },
     { name = "5b-rotation-ara", modifiers = [

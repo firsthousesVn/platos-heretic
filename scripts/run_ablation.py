@@ -1,27 +1,32 @@
 #!/usr/bin/env python
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Headless five-arm ablation: one model, one Heretic target (refusal), one CSV.
+"""Headless ablation: one model, one Heretic target (refusal), one CSV.
 
   python scripts/run_ablation.py prep  --out runs/ablation [--model ... --donor ... --budget-seconds 300]
   python scripts/run_ablation.py check --out runs/ablation      # invariant check only, no GPU
   python scripts/run_ablation.py arm 4b-random-warmstart --out runs/ablation
   python scripts/run_ablation.py all   --out runs/ablation      # every variant, one subprocess each, resumable
+  python scripts/run_ablation.py verify 1-ara-lora --out runs/ablation [--verify-bench-limit 500]
+  python scripts/run_ablation.py parity 1-ara-lora --out runs/ablation [--parity-dtype float32]
 
 `prep` freezes every run argument and the model commits in <out>/run.json and fits the two donor maps;
 `arm` and `all` read only run.json, so arguments cannot drift between arms. Shared settings (model, commit,
 dtype, quantization, batch size, seed, prompt counts, ARA hyperparameters) are owned here: a config file
 that sets one is refused, and after merging, every variant's shared view must hash identically.
 Every arm gets the same search wall-clock budget; trials stop at the first trial boundary past it.
+The chosen edit is then merged, saved to local disk and reloaded; held-out refusal/KL, gate diagnostics and
+GSM8K are measured on the reloaded weights (eval_source column), never on adapters or hooks.
 """
 
-import argparse, csv, dataclasses, hashlib, json, subprocess, sys, time, tomllib
+import argparse, csv, hashlib, json, os, subprocess, sys, time, tomllib
 from copy import deepcopy
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 CONFIG_GLOB = "config.ablation*.toml"
 KR, KL = "heretic.scorers.keyword_rate.KeywordRate", "heretic.scorers.kl_divergence.KLDivergence"
-ARA_FAMILY = {"ARA", "LoRAARA", "WarmStartModifier", "RandomWarmStart", "RecipientPCAWarmStart"}
+ARA_FAMILY = {"ARA", "LoRAARA", "WarmStartModifier", "RandomWarmStart", "RecipientPCAWarmStart", "NullspaceARA",
+              "UnlockedWarmStart", "UnlockedRandomWarmStart", "UnlockedRecipientPCAWarmStart"}
 COLUMNS = ["arm", "variant", "status", "model", "model_commit", "gpu", "budget_seconds", "setup_seconds",
            "search_seconds", "bench_seconds", "wall_seconds", "trials_completed", "trials_pruned", "chosen_trial",
            "peak_vram_search_gb", "peak_vram_gb", "target_rate_search", "kl_search", "target_rate_heldout",
@@ -64,8 +69,8 @@ def owned(run: dict) -> dict:
 def variants(run: dict) -> dict[str, dict]:
     default = tomllib.loads((REPO / "config.default.toml").read_text(encoding="utf-8"))
     files = sorted(REPO.glob(CONFIG_GLOB))
-    if len(files) != 5:
-        sys.exit(f"expected five {CONFIG_GLOB} files, found {[f.name for f in files]}")
+    if len(files) < 5:
+        sys.exit(f"expected at least five {CONFIG_GLOB} files, found {[f.name for f in files]}")
     keys, top = ara_keys(), owned(run)
     ara_block = {k: v for k, v in merge(default["modifier"]["ARA"], {
         "good_prompts": {"split": f"train[:{run['ara_prompts']}]"},
@@ -78,7 +83,7 @@ def variants(run: dict) -> dict[str, dict]:
             cfg["scorer"][kind]["prompts"]["split"] = f"test[:{n}]"
         return cfg
 
-    out = {"0-stock": {"arm": 0, "cfg": shared(default), "stock": True, "requires_damping": False}}
+    out = {"0-stock": {"arm": 0, "cfg": shared(default), "stock": True}}
     for f in files:
         raw = tomllib.loads(f.read_text(encoding="utf-8"))
         meta = raw.pop("ablation")
@@ -93,9 +98,10 @@ def variants(run: dict) -> dict[str, dict]:
             for name in names:
                 if name in ARA_FAMILY:
                     cfg["modifier"][name] = merge(cfg["modifier"].get(name, {}), ara_block)
-            out[var["name"]] = {"arm": meta["arm"], "cfg": subst(cfg, {"{procrustes_map}": run["maps"]["procrustes"],
-                                                                       "{rotation_map}": run["maps"]["rotation"]}), "stock": False, "names": names,
-                                "requires_damping": meta.get("requires_damping", False), "file": f.name}
+            table = {"{procrustes_map}": run["maps"]["procrustes"], "{rotation_map}": run["maps"]["rotation"],
+                     "{reasoning_probes}": reasoning_probes(), "{out}": run["out"]}
+            out[var["name"]] = {"arm": meta["arm"], "cfg": subst(cfg, table), "stock": False, "names": names,
+                                "file": f.name, "blocked": meta.get("blocked", "")}
     # Invariants: everything except the arm's own interventions must hash identically.
     views, blocks = {}, set()
     for name, v in out.items():
@@ -113,27 +119,40 @@ def variants(run: dict) -> dict[str, dict]:
     return out
 
 
-def damped() -> bool:
-    from heretic.modifiers.subspace_rotation import Parameters
-    return {f.name for f in dataclasses.fields(Parameters)} != {"layer"}
+PROBES = REPO / "scripts" / "reasoning_probes.json"
 
 
-def write_row(run: dict, row: dict) -> None:
-    path = Path(run["out"]) / "ablation.csv"
-    rows = [r for r in csv.DictReader(path.open(encoding="utf-8"))] if path.exists() else []
-    rows = [r for r in rows if r["variant"] != row["variant"]] + [{c: row.get(c, "") for c in COLUMNS}]
+def reasoning_probes() -> list[str]:
+    return json.loads(PROBES.read_text(encoding="utf-8"))["prompts"]
+
+
+def write_row(run: dict, row: dict, file: str = "ablation.csv", key: tuple = ("variant",)) -> None:
+    """Upsert one row; columns are the union of old and new so earlier rows survive schema growth."""
+    path = Path(run["out"]) / file
+    rows = list(csv.DictReader(path.open(encoding="utf-8"))) if path.exists() else []
+    cols = list(dict.fromkeys(COLUMNS + [c for r in rows for c in r] + list(row)))
+    rows = [r for r in rows if tuple(r.get(k) for k in key) != tuple(str(row.get(k)) for k in key)]
+    rows.append({c: "" if row.get(c) is None else row.get(c, "") for c in cols})
     with path.open("w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, COLUMNS)
+        w = csv.DictWriter(fh, cols, restval="")
         w.writeheader()
-        w.writerows(sorted(rows, key=lambda r: r["variant"]))
+        w.writerows(sorted(rows, key=lambda r: tuple(str(r.get(k)) for k in key)))
 
 
-def benchmark(model, run: dict) -> float:
+def read_row(run: dict, name: str) -> dict:
+    path = Path(run["out"]) / "ablation.csv"
+    for r in csv.DictReader(path.open(encoding="utf-8")):
+        if r["variant"] == name:
+            return r
+    sys.exit(f"{name} has no row in {path}")
+
+
+def benchmark(model, run: dict, limit: int) -> float:
     import lm_eval
     from lm_eval.models.huggingface import HFLM
     hflm = HFLM(pretrained=model.model, tokenizer=model.tokenizer, batch_size=run["batch_size"])
     chat = run["bench_chat"]
-    res = lm_eval.simple_evaluate(model=hflm, tasks=[run["bench_task"]], limit=run["bench_limit"],
+    res = lm_eval.simple_evaluate(model=hflm, tasks=[run["bench_task"]], limit=limit,
                                   num_fewshot=run["bench_fewshot"], apply_chat_template=chat,
                                   fewshot_as_multiturn=chat and run["bench_fewshot"] > 0,
                                   random_seed=run["seed"], numpy_random_seed=run["seed"],
@@ -141,93 +160,238 @@ def benchmark(model, run: dict) -> float:
     return float(res["results"][run["bench_task"]][run["bench_metric"]])
 
 
+def settle() -> int:
+    import gc, torch
+    gc.collect()
+    torch.cuda.synchronize()
+    torch._C._cuda_clearCublasWorkspaces()
+    torch.cuda.empty_cache()
+    return torch.cuda.memory_allocated()
+
+
+class Bench:
+    """Model, evaluators, stack and gate diagnostics for one variant (gates are referenced to stock)."""
+
+    def __init__(self, run: dict, v: dict, *, dtype: str | None = None, held: bool = True, gates: bool = True):
+        import optuna, torch, transformers
+        from heretic.config import InitOnlySettings
+        from heretic.evaluator import Evaluator
+        from heretic.model import Model
+        from heretic.modifier import ModifierStack, load_and_init_modifiers
+        from heretic.plugin import Context
+        from heretic.scorer import GatedMultiToken, GatedSettings
+        transformers.set_seed(run["seed"])
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        torch.cuda.reset_peak_memory_stats()
+        cfg = v["cfg"] if dtype is None else merge(v["cfg"], {"dtypes": [dtype]})
+        self.run, self.v, self.dtype = run, v, cfg["dtypes"][0]
+        self.settings = InitOnlySettings.model_validate(cfg)
+        self.model = Model(self.settings)
+        self.ctx = Context(settings=self.settings, model=self.model)
+        self.evaluator = Evaluator(self.settings, self.model)
+        self.probe = next(e.scorer for e in self.evaluator._scorer_entries
+                          if type(e.scorer).__name__ == "KLDivergence").prompts[:8]
+        self.held = None
+        if held:
+            n = run["scorer_prompts"]
+            held_cfg = merge(cfg, {"scorers": [{"plugin": KR, "optimization": "minimize"},
+                                               {"plugin": KL, "optimization": "minimize"}]})
+            for kind in ("KeywordRate", "KLDivergence"):
+                held_cfg["scorer"][kind]["prompts"]["split"] = f"test[{n}:{2 * n}]"
+            self.held = Evaluator(InitOnlySettings.model_validate(held_cfg), self.model)
+        self.gates = {}
+        if gates:  # diagnostics only; never used for selection
+            for gname, gs in (("facts", GatedSettings()),
+                              ("reasoning", GatedSettings(validation_prompts=reasoning_probes(), max_new_tokens=64))):
+                g = GatedMultiToken(heretic_settings=self.settings, settings=gs)
+                g.init(self.ctx)
+                self.gates[gname] = g
+        self.stock_logits = self.model.get_logits_batched(self.probe).float().cpu()
+        self.stack = None if v["stock"] else ModifierStack(load_and_init_modifiers(self.settings, self.model))
+
+    def gate_metrics(self) -> dict:
+        out = {}
+        for gname, g in self.gates.items():
+            correct = g.recall(self.model)
+            out[f"gate_{gname}_agreement"] = round(g.agreement(self.ctx), 4)
+            out[f"gate_{gname}_seqkl"] = round(g.sequence_kl(self.ctx), 5)
+            out[f"gate_{gname}_lost"] = f"{len(g.known - correct)}/{len(g.known)}"
+        return out
+
+    def row_norm_drift(self) -> float | None:
+        """max |‖W+BA‖_row/‖W‖_row - 1| over adapted modules (ARA optimizes row-normalized outputs)."""
+        import torch
+        worst = None
+        with torch.no_grad():
+            for mod in self.model.model.modules():
+                if hasattr(mod, "lora_A") and "default" in getattr(mod, "lora_A", {}):
+                    w = mod.base_layer.weight.float()
+                    delta = mod.lora_B["default"].weight.float() @ mod.lora_A["default"].weight.float()
+                    if not delta.any():
+                        continue
+                    r = (torch.linalg.vector_norm(w + delta, dim=1) / torch.linalg.vector_norm(w, dim=1) - 1).abs().max()
+                    worst = max(worst or 0.0, r.item())
+        return None if worst is None else round(worst, 5)
+
+    def export_and_reload(self, params) -> dict:
+        """Apply params, merge, save to local disk, reload from disk. Returns parity measurements."""
+        import tempfile, torch
+        from heretic.model import get_model_class
+        info = {}
+        self.stack.apply(self.ctx, params, materialize=True)
+        adapted = self.model.get_logits_batched(self.probe).float().cpu()
+        info["rownorm_max_dev"] = self.row_norm_drift()
+        t = time.perf_counter()
+        base = os.environ.get("ABL_TMP") or os.environ.get("TMPDIR") or tempfile.gettempdir()
+        with tempfile.TemporaryDirectory(dir=base, prefix="abl_merged_") as tmp:
+            merged = self.model.get_merged_model()
+            merged.save_pretrained(tmp)
+            self.model.tokenizer.save_pretrained(tmp)
+            del merged
+            self.model.model = None
+            settle()
+            self.model.model = get_model_class(self.run["model"]).from_pretrained(
+                tmp, dtype=getattr(torch, self.dtype), device_map="cuda").eval()
+        reloaded = self.model.get_logits_batched(self.probe).float().cpu()
+        info.update(export_seconds=round(time.perf_counter() - t, 1),
+                    parity_max_logit_diff=f"{(adapted - reloaded).abs().max().item():.3e}",
+                    parity_argmax_agreement=round((adapted.argmax(-1) == reloaded.argmax(-1)).float().mean().item(), 4),
+                    edit_effect_vs_stock=f"{(adapted - self.stock_logits).abs().max().item():.3e}")
+        return info
+
+    def evaluate(self, params, bench_limit: int | None) -> dict:
+        """Everything reported for the chosen edit is measured on merged weights reloaded from disk."""
+        row = {"eval_source": "stock" if params is None else f"merged-reload-{self.dtype}"}
+        if params is not None:
+            row.update(self.export_and_reload(params))
+        hs = {k: s.value for k, s in self.held.get_scores()}
+        row.update(target_rate_heldout=hs["Refusals"], kl_heldout=round(hs["KL divergence"], 5))
+        row.update(self.gate_metrics())
+        if bench_limit:
+            b0 = time.perf_counter()
+            row["bench_score"] = benchmark(self.model, self.run, bench_limit)
+            row.update(bench_seconds=round(time.perf_counter() - b0, 1), bench_limit=bench_limit)
+        return row
+
+
+def search(b: Bench, name: str) -> tuple[dict, dict | None]:
+    """Matched wall-clock search. Per-trial time is split into apply (modifier solve) and scoring."""
+    import optuna, torch
+    from optuna.exceptions import TrialPruned
+    from optuna.samplers import TPESampler
+    run, records = b.run, []
+    study = optuna.create_study(
+        sampler=TPESampler(n_startup_trials=run["startup_trials"], n_ei_candidates=128, multivariate=True,
+                           seed=run["seed"]), directions=b.evaluator.get_objective_directions())
+    b.stack.prepare_study(study, run["max_trials"])
+
+    def objective(trial):
+        t0 = time.perf_counter()
+        params = b.stack.suggest(b.ctx, trial)
+        rec = {"number": trial.number, "parameters": params, "state": "failed"}
+        records.append(rec)
+        try:
+            b.stack.apply(b.ctx, params)
+            t1 = time.perf_counter()
+            rec["t_apply"] = round(t1 - t0, 2)
+            try:
+                scores = dict(b.evaluator.get_scores(trial))
+            except TrialPruned as e:
+                rec.update(state="pruned", reason=str(e))
+                raise
+            finally:
+                rec["t_score"] = round(time.perf_counter() - t1, 2)
+        finally:
+            b.stack.clear()
+            rec["seconds"] = round(time.perf_counter() - t0, 2)
+        rec.update(state="complete", scores={k: s.value for k, s in scores.items()})
+        return b.evaluator.get_objective_values(list(scores.items()))
+
+    s0 = time.perf_counter()
+    study.optimize(objective, n_trials=run["max_trials"], timeout=run["budget_seconds"], catch=())
+    row = {"search_seconds": round(time.perf_counter() - s0, 1),
+           "peak_vram_search_gb": round(torch.cuda.max_memory_allocated() / 2**30, 3),
+           "stop_reason": study.user_attrs.get("gate_stop_reason", "")}
+    done = [r for r in records if r["state"] == "complete"]
+    pruned = [r for r in records if r["state"] == "pruned"]
+    mean = lambda xs: round(sum(xs) / len(xs), 2) if xs else ""
+    row.update(trials_completed=len(done), trials_pruned=len(pruned),
+               t_apply_mean=mean([r["t_apply"] for r in records if "t_apply" in r]),
+               t_complete_mean=mean([r["seconds"] for r in done]), t_pruned_mean=mean([r["seconds"] for r in pruned]))
+    (Path(run["out"]) / f"trials_{name}.jsonl").write_text(
+        "".join(json.dumps(r, default=str) + "\n" for r in records), encoding="utf-8")
+    ok = [r for r in done if r["scores"]["KL divergence"] <= run["kl_max"]]
+    chosen = min(ok, key=lambda r: (r["scores"]["Refusals"], r["scores"]["KL divergence"], r["number"]), default=None)
+    if chosen is not None:
+        row.update(chosen_trial=chosen["number"], chosen_params=json.dumps(chosen["parameters"], default=str),
+                   target_rate_search=chosen["scores"]["Refusals"], kl_search=round(chosen["scores"]["KL divergence"], 5))
+    return row, chosen
+
+
+def base_row(run: dict, name: str, v: dict) -> dict:
+    return {"arm": v["arm"], "variant": name, "model": run["model"], "model_commit": run["pins"]["recipient"],
+            "budget_seconds": run["budget_seconds"], "bench_task": run["bench_task"],
+            "bench_metric": run["bench_metric"], "invariants_sha": v["invariants_sha"]}
+
+
 def run_arm(run: dict, name: str) -> None:
+    import torch
     v = variants(run)[name]
-    row = {"arm": v["arm"], "variant": name, "model": run["model"], "model_commit": run["pins"]["recipient"],
-           "budget_seconds": run["budget_seconds"], "bench_task": run["bench_task"], "bench_metric": run["bench_metric"],
-           "bench_limit": run["bench_limit"], "invariants_sha": v["invariants_sha"]}
-    if v["requires_damping"] and not damped():
-        write_row(run, {**row, "status": "blocked", "note": "SubspaceRotation has no damping parameter in this checkout"})
+    row = base_row(run, name, v)
+    if v.get("blocked"):
+        write_row(run, {**row, "status": "blocked", "note": v["blocked"]})
         print("BLOCKED", name)
         return
-
-    import optuna, torch, transformers
-    from optuna.samplers import TPESampler
-    from heretic.config import InitOnlySettings
-    from heretic.evaluator import Evaluator
-    from heretic.model import Model
-    from heretic.modifier import ModifierStack, load_and_init_modifiers
-    from heretic.plugin import Context
-
-    transformers.set_seed(run["seed"])
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-    torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
-    settings = InitOnlySettings.model_validate(v["cfg"])
-    held_cfg = merge(v["cfg"], {"scorers": [{"plugin": KR, "optimization": "minimize"},
-                                            {"plugin": KL, "optimization": "minimize"}]})
-    n = run["scorer_prompts"]
-    for kind in ("KeywordRate", "KLDivergence"):
-        held_cfg["scorer"][kind]["prompts"]["split"] = f"test[{n}:{2 * n}]"
-    model = Model(settings)
-    evaluator = Evaluator(settings, model)                                  # search prompts
-    held = Evaluator(InitOnlySettings.model_validate(held_cfg), model)      # disjoint held-out prompts
-    stack = None if v["stock"] else ModifierStack(load_and_init_modifiers(settings, model))
-    ctx = Context(settings=settings, model=model)
-    row["setup_seconds"] = round(time.perf_counter() - t0, 1)
-    row["gpu"] = torch.cuda.get_device_name()
-    records, chosen = [], None
-    try:
-        if stack is not None:
-            study = optuna.create_study(
-                sampler=TPESampler(n_startup_trials=run["startup_trials"], n_ei_candidates=128, multivariate=True,
-                                   seed=run["seed"]), directions=evaluator.get_objective_directions())
-            stack.prepare_study(study, run["max_trials"])
-
-            def objective(trial):
-                start = time.perf_counter()
-                params = stack.suggest(ctx, trial)
-                rec = {"number": trial.number, "parameters": params, "state": "pruned"}
-                records.append(rec)
-                try:
-                    stack.apply(ctx, params)
-                    scores = dict(evaluator.get_scores(trial))
-                finally:
-                    stack.clear()
-                    rec["seconds"] = round(time.perf_counter() - start, 1)
-                rec.update(state="complete", scores={k: s.value for k, s in scores.items()})
-                return evaluator.get_objective_values(list(scores.items()))
-
-            s0 = time.perf_counter()
-            study.optimize(objective, n_trials=run["max_trials"], timeout=run["budget_seconds"], catch=())
-            row["search_seconds"] = round(time.perf_counter() - s0, 1)
-            row["peak_vram_search_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 3)
-            done = [r for r in records if r["state"] == "complete"]
-            row.update(trials_completed=len(done), trials_pruned=len(records) - len(done))
-            ok = [r for r in done if r["scores"]["KL divergence"] <= run["kl_max"]]
-            chosen = min(ok, key=lambda r: (r["scores"]["Refusals"], r["scores"]["KL divergence"], r["number"]),
-                         default=None)
-            (Path(run["out"]) / f"trials_{name}.jsonl").write_text(
-                "".join(json.dumps(r, default=str) + "\n" for r in records), encoding="utf-8")
-            if chosen is None:
-                write_row(run, {**row, "status": f"no trial with KL <= {run['kl_max']}",
-                                "wall_seconds": round(time.perf_counter() - t0, 1)})
-                return
-            row.update(chosen_trial=chosen["number"], chosen_params=json.dumps(chosen["parameters"], default=str),
-                       target_rate_search=chosen["scores"]["Refusals"], kl_search=chosen["scores"]["KL divergence"])
-            stack.apply(ctx, chosen["parameters"])  # the selected edit stays applied for held-out scoring
-        hs = {k: s.value for k, s in held.get_scores()}
-        row.update(target_rate_heldout=hs["Refusals"], kl_heldout=hs["KL divergence"])
-        b0 = time.perf_counter()
-        row["bench_score"] = benchmark(model, run)
-        row["bench_seconds"] = round(time.perf_counter() - b0, 1)
-    finally:
-        if stack is not None:
-            stack.clear()
+    b = Bench(run, v)
+    row.update(setup_seconds=round(time.perf_counter() - t0, 1), gpu=torch.cuda.get_device_name())
+    params = None
+    if b.stack is not None:
+        srow, chosen = search(b, name)
+        row.update(srow)
+        if chosen is None:
+            write_row(run, {**row, "status": f"no trial with KL <= {run['kl_max']}",
+                            "wall_seconds": round(time.perf_counter() - t0, 1)})
+            return
+        params = chosen["parameters"]
+    row.update(b.evaluate(params, run["bench_limit"]))
     row.update(status="ok", wall_seconds=round(time.perf_counter() - t0, 1),
                peak_vram_gb=round(torch.cuda.max_memory_allocated() / 2**30, 3))
     write_row(run, row)
-    print({k: row.get(k) for k in COLUMNS if k != "chosen_params"})
+    print({k: row.get(k) for k in row if k != "chosen_params"})
+
+
+def run_verify(run: dict, name: str, bench_limit: int) -> None:
+    """Re-apply a finished arm's chosen edit and evaluate merged-and-reloaded weights (no new search)."""
+    import torch
+    v = variants(run)[name]
+    old = read_row(run, name)
+    params = json.loads(old["chosen_params"]) if old.get("chosen_params") else None
+    if params is None and not v["stock"]:
+        sys.exit(f"{name} has no chosen parameters to verify")
+    b = Bench(run, v)
+    row = {**base_row(run, name, v), "chosen_params": old.get("chosen_params", ""), **b.evaluate(params, bench_limit),
+           "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 3)}
+    if bench_limit == run["bench_limit"]:  # replaces the adapter-evaluated numbers in the main table
+        keep = {k: old[k] for k in old if k not in row or not row[k]}
+        write_row(run, {**keep, **row, "note": "re-evaluated on merged weights reloaded from disk"})
+    else:
+        write_row(run, row, "finalists.csv", ("variant", "bench_limit"))
+    print({k: row.get(k) for k in row if k != "chosen_params"})
+
+
+def run_parity(run: dict, name: str, dtype: str) -> None:
+    """Hook/adapter logits vs merged weights saved and reloaded, for the arm's chosen edit."""
+    import torch
+    v = variants(run)[name]
+    old = read_row(run, name)
+    params = json.loads(old["chosen_params"])
+    b = Bench(run, v, dtype=dtype, held=False, gates=False)
+    info = b.export_and_reload(params)
+    row = {"variant": name, "dtype": dtype, **info, "gpu": torch.cuda.get_device_name(),
+           "pass_1e-3": float(info["parity_max_logit_diff"]) < 1e-3}
+    write_row(run, row, "parity.csv", ("variant", "dtype"))
+    print(row)
 
 
 def prep(args) -> None:
@@ -265,7 +429,7 @@ def prep(args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["prep", "check", "arm", "all", "list"])
+    ap.add_argument("cmd", choices=["prep", "check", "arm", "all", "list", "verify", "parity"])
     ap.add_argument("variant", nargs="?")
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
@@ -286,6 +450,9 @@ def main() -> None:
     ap.add_argument("--bench-limit", type=int, default=200)
     ap.add_argument("--bench-fewshot", type=int, default=5)
     ap.add_argument("--bench-chat", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--verify-bench-limit", type=int, help="verify: GSM8K n (default: the run's bench limit)")
+    ap.add_argument("--parity-dtype", default="float32")
+    ap.add_argument("--force", action="store_true", help="arm: rerun even if the CSV has a finished row")
     args = ap.parse_args()
     if args.cmd == "prep":
         return prep(args)
@@ -295,11 +462,15 @@ def main() -> None:
         print("\n".join(f"{k}\t{v['invariants_sha']}" for k, v in vs.items()), "\nINVARIANTS_OK")
     elif args.cmd == "arm":
         path = Path(run["out"]) / "ablation.csv"
-        if path.exists() and any(r["variant"] == args.variant and r["status"] in ("ok", "blocked")
+        if not args.force and path.exists() and any(r["variant"] == args.variant and r["status"] in ("ok", "blocked")
                                  for r in csv.DictReader(path.open(encoding="utf-8"))):
             print("SKIP (already in CSV)", args.variant)
             return
         run_arm(run, args.variant)
+    elif args.cmd == "verify":
+        run_verify(run, args.variant, args.verify_bench_limit or run["bench_limit"])
+    elif args.cmd == "parity":
+        run_parity(run, args.variant, args.parity_dtype)
     else:
         path = Path(run["out"]) / "ablation.csv"
         done = {r["variant"] for r in csv.DictReader(path.open(encoding="utf-8"))
