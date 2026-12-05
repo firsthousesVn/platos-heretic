@@ -31,4 +31,10 @@ variants = [
     { name = "8d-banded-knee", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", overcorrect_range = [0.90, 1.05] } } },
     # Fine knee: 8d put the step between 0.997 (refusal 0.14, KL 0.036) and 1.007 (refusal 0, KL 0.57).
     { name = "8e-banded-knee-fine", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", overcorrect_range = [0.995, 1.010] } } },
+    # Post-solve scale: 8a's solve (cached, solved once) applied as W + c*BA, c searched. Seeds vary LoRA A init only.
+    { name = "8f-banded-postscale", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 2.0] } } },
+    { name = "8f-banded-postscale-s1", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 2.0], solver_seed = 1 } } },
+    { name = "8f-banded-postscale-s2", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 2.0], solver_seed = 2 } } },
+    # Head-to-head: strictly convex extrapolated-target loss on 8a's layers/k/preserve weight; gamma, s/p, mu searched.
+    { name = "10-convex-target", modifiers = [{ plugin = "plugins/banded_ara.py:ConvexTargetARA" }], modifier = { ConvexTargetARA = { rank_path = "{layer_rank}", fixed_parameters = "{arm8a_params}" } } },
 ]

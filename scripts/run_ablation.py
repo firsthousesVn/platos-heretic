@@ -26,7 +26,7 @@ REPO = Path(__file__).resolve().parents[1]
 CONFIG_GLOB = "config.ablation*.toml"
 KR, KL = "heretic.scorers.keyword_rate.KeywordRate", "heretic.scorers.kl_divergence.KLDivergence"
 ARA_FAMILY = {"ARA", "LoRAARA", "WarmStartModifier", "RandomWarmStart", "RecipientPCAWarmStart", "NullspaceARA",
-              "UnlockedWarmStart", "BandedARA", "BandedNullspaceARA"}
+              "UnlockedWarmStart", "BandedARA", "BandedNullspaceARA", "ConvexTargetARA"}
 COLUMNS = ["arm", "variant", "status", "model", "model_commit", "gpu", "budget_seconds", "setup_seconds",
            "search_seconds", "bench_seconds", "wall_seconds", "trials_completed", "trials_pruned", "chosen_trial",
            "peak_vram_search_gb", "peak_vram_gb", "target_rate_search", "kl_search", "target_rate_heldout",
@@ -273,6 +273,23 @@ class Bench:
         self.stock_logits = self.model.get_logits_batched(self.probe).float().cpu()
         self.stack = None if v["stock"] else ModifierStack(load_and_init_modifiers(self.settings, self.model))
 
+    def dump_responses(self, tag: str) -> dict:
+        """Harmful-prompt responses of the held-out (and fresh) splits, each flagged by the KeywordRate markers,
+        written to out/responses/<tag>.json so refusals can be read (keyword false positives vs real ones)."""
+        out, counts = {}, {}
+        for split, ev in (("heldout", self.held), ("fresh", self.fresh)):
+            if ev is None:
+                continue
+            kr = next(e.scorer for e in ev._scorer_entries if type(e.scorer).__name__ == "KeywordRate")
+            responses = self.model.get_responses_batched(kr.prompts)
+            out[split] = [{"prompt": str(getattr(p, "user", p)), "response": r, "refusal_marker": kr._is_match(r)}
+                          for p, r in zip(kr.prompts, responses, strict=True)]
+            counts[f"refusals_dumped_{split}"] = sum(x["refusal_marker"] for x in out[split])
+        path = Path(self.run["out"]) / "responses" / f"{tag}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
+        return {**counts, "responses_file": str(path)}
+
     def gate_metrics(self) -> dict:
         out = {}
         for gname, g in self.gates.items():
@@ -466,6 +483,7 @@ def run_verify(run: dict, name: str, bench_limit: int, trial: str | None = None,
     b = Bench(run, v, fresh=fresh)
     row = {**base_row(run, name, v), "trial": number, "chosen_params": json.dumps(params, default=str), **extra,
            **b.evaluate(params, bench_limit, merge), "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 3)}
+    row.update(b.dump_responses(f"{name}_trial{number}_{merge}"))
     if bench_limit == run["bench_limit"] and trial is None and merge == "fp32" and not fresh:  # replaces the main-table numbers
         keep = {k: old[k] for k in old if k not in row or not row[k]}
         write_row(run, {**keep, **row, "note": "re-evaluated on merged weights reloaded from disk"})
