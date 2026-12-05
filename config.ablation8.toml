@@ -1,5 +1,5 @@
 # Ablation arm 8: ARA restricted to the causally ranked refusal band (plugins/banded_ara.py), and cheaper solves.
-# Band = [min, max + 1) of the top-5 layers of seeds/layer_rank.json (scripts/rank_layers.py: refusal rate of
+# Band = [min, max + 1) of the layers in seeds/layer_rank.json whose ablation halves refusal or better (scripts/rank_layers.py: refusal rate of
 # generated responses with each layer's diff-in-means direction ablated at every layer). Trials search start/end
 # inside the band. Arm 2's timing showed the ARA L-BFGS solve (26-38 s) dominates a trial and runs before any
 # scorer, so the solve is what these variants shrink:

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """ARA restricted to the causally ranked refusal band, with optional cheaper solves (plugin).
 
-The band is [min, max + 1) of the top `band_top` layers of scripts/rank_layers.py (refusal rate of
+The band is [min, max + 1) of the layers of scripts/rank_layers.py whose direction, ablated everywhere,
+cuts refusal to <= band_fraction (0.5) x stock (refusal rate of
 generated responses with each layer's diff-in-means direction ablated everywhere). Every trial's
 start/end layer indices are searched inside the band instead of ARA's [0, L/2] x [L/2 + 1, L].
 The solver_* settings, when set, replace ARA's shared n_optimization_steps / max_iter / lora_rank
@@ -35,7 +36,9 @@ nsa = sys.modules[_name]
 
 class BandFields(BaseModel):
     rank_path: str = "seeds/layer_rank.json"
-    band_top: int = 5
+    # Band = span of layers whose direction, ablated everywhere, cuts refusal to <= band_fraction x stock.
+    # (A fixed top-k let a deep layer at 0.81 refusal in via the readout tiebreak and doubled the 4B band.)
+    band_fraction: float = 0.5
     solver_steps: int | None = None      # replaces n_optimization_steps
     solver_max_iter: int | None = None   # replaces max_iter (L-BFGS inner iterations per step)
     solver_lora_rank: int | None = None  # replaces lora_rank
@@ -50,10 +53,13 @@ class BandMixin:
                          ("solver_lora_rank", "lora_rank")):
             if getattr(s, src) is not None:
                 setattr(s, dst, getattr(s, src))
-        ranked = json.loads(Path(s.rank_path).read_text(encoding="utf-8"))["ranked"][: s.band_top]
-        self.band = (min(ranked), max(ranked) + 1)
+        rank = json.loads(Path(s.rank_path).read_text(encoding="utf-8"))
+        hits = [r["layer"] for r in rank["layers"] if r["refusal_ablated"] <= s.band_fraction * rank["base_refusal"]]
+        if not hits:
+            raise ValueError(f"No layer's ablation cuts refusal to {s.band_fraction} x stock")
+        self.band = (min(hits), max(hits) + 1)
         depth = len(ctx.get_model().get_layers())
-        print(f"* Band [{self.band[0]}, {self.band[1]}) of {depth} layers from top-{s.band_top} {ranked}; "
+        print(f"* Band [{self.band[0]}, {self.band[1]}) of {depth} layers: refusal <= {s.band_fraction} x stock at {hits}; "
               f"solver steps {s.n_optimization_steps} x max_iter {s.max_iter}, lora_rank {s.lora_rank}")
         super().init(ctx)
 
