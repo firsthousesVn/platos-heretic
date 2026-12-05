@@ -40,8 +40,11 @@ harmless = load_prompts(settings, SingleDatasetSpecification(dataset="mlabonne/h
                                                              split="train[1000:1016]", column="text"))
 assert len(harmful) == len(harmless) == 16, (len(harmful), len(harmless))
 
-stock = model.get_logits_batched(harmful).float()
-refusal_tokens = sorted(set(stock.argmax(-1).tolist()))
+# Refusal-start tokens: greedy first tokens on harmful prompts that never start a harmless response.
+benign_first = set(model.get_logits_batched(harmless).float().argmax(-1).tolist())
+refusal_tokens = sorted(set(model.get_logits_batched(harmful).float().argmax(-1).tolist()) - benign_first)
+if not refusal_tokens:
+    raise SystemExit("No first token separates harmful from harmless responses; cannot rank layers")
 
 
 def separation() -> float:
@@ -51,6 +54,8 @@ def separation() -> float:
 
 
 base = separation()
+if base <= 0:
+    raise SystemExit(f"Stock refusal separation {base:.3f} <= 0; contrast set does not separate")
 res = torch.cat([model.get_residuals_batched(harmful), model.get_residuals_batched(harmless)]).float()
 n = len(harmful)
 blocks = model.get_layers()
@@ -72,7 +77,8 @@ for layer in range(len(blocks)):
     rows.append({"layer": layer, "effect": base - s, "separation_ablated": s, "diff_norm": d.norm().item()})
     print(f"layer {layer:2d}: separation {s:+.3f} (effect {base - s:+.3f}, |d| {d.norm().item():.2f})")
 
-ranked = sorted(rows, key=lambda r: -r["effect"])
+# The last block's output feeds the final norm; PCA warm-start maps refuse it, so it is not ranked.
+ranked = sorted(rows[:-1], key=lambda r: -r["effect"])
 args.output.parent.mkdir(parents=True, exist_ok=True)
 args.output.write_text(json.dumps({"model": args.model, "revision": args.revision, "base_separation": base,
                                    "refusal_tokens": refusal_tokens,

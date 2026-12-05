@@ -146,6 +146,9 @@ class DampedRotation(Modifier[Parameters]):
                           trial.suggest_categorical("rotation_rank", self.ranks),
                           trial.suggest_float("rotation_alpha", lo, hi))
 
+    def reset_model(self, ctx: Context) -> None:  # hook runtime only: the stack clears the hooks
+        raise RuntimeError("DampedRotation has no LoRA path")
+
     @torch.no_grad()
     def modify_model(self, ctx: Context, parameters: Parameters) -> None:
         q, r = self.rotations[parameters.layer][parameters.rank]
