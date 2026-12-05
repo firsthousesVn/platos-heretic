@@ -35,6 +35,12 @@ variants = [
     { name = "8f-banded-postscale", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 2.0] } } },
     { name = "8f-banded-postscale-s1", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 2.0], solver_seed = 1 } } },
     { name = "8f-banded-postscale-s2", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 2.0], solver_seed = 2 } } },
+    # Footprint sweep on 8f (post-solve scale, 8a's other parameters): one component only, or a lower LoRA rank.
+    { name = "8g-postscale-down-proj", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 3.0], components = ["mlp.down_proj"] } } },
+    { name = "8g-postscale-o-proj", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 3.0], components = ["attn.o_proj"] } } },
+    { name = "8h-postscale-rank1", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 3.0], solver_lora_rank = 1 } } },
+    { name = "8h-postscale-rank4", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 3.0], solver_lora_rank = 4 } } },
+    { name = "8h-postscale-rank8", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", post_scale_range = [1.0, 3.0], solver_lora_rank = 8 } } },
     # Head-to-head: strictly convex extrapolated-target loss on 8a's layers/k/preserve weight; gamma, s/p, mu searched.
     { name = "10-convex-target", modifiers = [{ plugin = "plugins/banded_ara.py:ConvexTargetARA" }], modifier = { ConvexTargetARA = { rank_path = "{layer_rank}", fixed_parameters = "{arm8a_params}" } } },
 ]

@@ -70,6 +70,8 @@ class BandFields(BaseModel):
     # Seed for LoRA A's initialization only (default: the run seed). Varying it at fixed parameters measures
     # solver-seed variance, not search variance.
     solver_seed: int | None = None
+    # Edit only these components (e.g. ["mlp.down_proj"] or ["attn.o_proj"]); default: all of ARA's.
+    components: list[str] | None = None
 
 
 class BandMixin:
@@ -87,6 +89,11 @@ class BandMixin:
             raise ValueError(f"No layer's ablation cuts refusal to {s.band_fraction} x stock")
         self.band = (min(hits), max(hits) + 1)
         depth = len(ctx.get_model().get_layers())
+        self.ctx_model = ctx.get_model()
+        if s.components is not None:
+            have = set(self.ctx_model.get_layer_modules(self.band[0]))
+            if not set(s.components) <= have:
+                raise ValueError(f"components {s.components} not in {sorted(have)}")
         print(f"* Band [{self.band[0]}, {self.band[1]}) of {depth} layers: refusal <= {s.band_fraction} x stock at {hits}; "
               f"solver steps {s.n_optimization_steps} x max_iter {s.max_iter}, lora_rank {s.lora_rank}")
         super().init(ctx)
@@ -103,18 +110,28 @@ class BandMixin:
         return params
 
     def seeded(self, fn):
-        if self.settings.solver_seed is None:
-            return fn()
-        old, self.heretic_settings.seed = self.heretic_settings.seed, self.settings.solver_seed
+        """Run a solve with the solver seed and the component filter applied."""
+        s = self.settings
+        model = None
+        if s.components is not None:
+            model = self.ctx_model
+            full = model.get_layer_modules
+            model.get_layer_modules = lambda i: {k: v for k, v in full(i).items() if k in s.components}
+        old = self.heretic_settings.seed
+        if s.solver_seed is not None:
+            self.heretic_settings.seed = s.solver_seed
         try:
             return fn()
         finally:
             self.heretic_settings.seed = old
+            if model is not None:
+                del model.get_layer_modules
 
     def edited_modules(self, ctx: Context, parameters) -> list:
         model = ctx.get_model()
         return [m for i in range(parameters.start_layer_index, parameters.end_layer_index)
-                for mods in model.get_layer_modules(i).values() for m in mods]
+                for comp, mods in model.get_layer_modules(i).items() for m in mods
+                if self.settings.components is None or comp in self.settings.components]
 
     def suggest_layer_range(self, ctx: Context, trial: Trial) -> tuple[int, int]:
         lo, hi = self.band
