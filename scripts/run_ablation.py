@@ -497,6 +497,53 @@ def run_parity(run: dict, name: str, dtype: str, merge: str = "fp32") -> None:
     print(row)
 
 
+def run_probe(run: dict, name: str, trial: str | None, scales: list[float]) -> None:
+    """No-training probe of one edit: W0 + c*dW for each c, applied raw and row-renormalized
+    (rows rescaled to ||W0_row||, which is what ARA's objective sees with preserve_row_magnitudes).
+    Scored on the search and held-out splits (in memory, bf16; no export). Rows go to probe.csv."""
+    import torch
+    v = variants(run)[name]
+    if trial in (None, "chosen"):
+        old = read_row(run, name)
+        params, number = json.loads(old["chosen_params"]), old["chosen_trial"]
+    else:
+        params, number = trial_record(run, name, int(trial))["parameters"], int(trial)
+    b = Bench(run, v, gates=False)
+    b.stack.apply(b.ctx, params, materialize=True)
+    edits = []
+    with torch.no_grad():
+        for mod in b.model.model.modules():
+            if hasattr(mod, "lora_A") and "default" in getattr(mod, "lora_A", {}):
+                d = mod.scaling["default"] * (mod.lora_B["default"].weight.float() @ mod.lora_A["default"].weight.float())
+                if d.any():
+                    edits.append((mod.base_layer.weight, mod.base_layer.weight.detach().float().clone(), d))
+                mod.lora_B["default"].weight.zero_()
+    print(f"probe {name} trial {number}: {len(edits)} edited projections")
+    try:
+        for renorm in (False, True):
+            for c in scales:
+                worst = 0.0
+                with torch.no_grad():
+                    for w, w0, d in edits:
+                        new = w0 + c * d
+                        if renorm:
+                            new = new * (w0.norm(dim=1, keepdim=True) / new.norm(dim=1, keepdim=True))
+                        worst = max(worst, (new.norm(dim=1) / w0.norm(dim=1) - 1).abs().max().item())
+                        w.copy_(new.to(w.dtype))
+                ss = {k: x.value for k, x in b.evaluator.get_scores()}
+                hs = {k: x.value for k, x in b.held.get_scores()}
+                row = {"variant": name, "trial": number, "mode": "renorm" if renorm else "raw", "scale": c,
+                       "target_rate_search": ss["Refusals"], "kl_search": round(ss["KL divergence"], 5),
+                       "target_rate_heldout": hs["Refusals"], "kl_heldout": round(hs["KL divergence"], 5),
+                       "rownorm_max_dev": round(worst, 5), "dtype": b.dtype}
+                write_row(run, row, "probe.csv", ("variant", "trial", "mode", "scale"))
+                print("PROBE", row)
+    finally:
+        with torch.no_grad():
+            for w, w0, _ in edits:
+                w.copy_(w0.to(w.dtype))
+
+
 def prep(args) -> None:
     from huggingface_hub import HfApi
     from transformers import AutoConfig
@@ -507,7 +554,7 @@ def prep(args) -> None:
             "donor": args.donor_revision or HfApi().model_info(args.donor).sha}
     run = {k: v for k, v in vars(args).items()
            if k not in ("cmd", "recipient_revision", "donor_revision", "verify_bench_limit", "parity_dtype", "force",
-                        "select", "refusal_cap", "trial", "merge", "fresh")}
+                        "select", "refusal_cap", "trial", "merge", "fresh", "scales")}
     run.update(out=str(out), pins=pins, maps={"procrustes": str(out / "seeds" / "procrustes_map.pt"),
                                               "rotation": str(out / "seeds" / "rotation_map.pt")})
     if (out / "run.json").exists():
@@ -554,7 +601,8 @@ def prep(args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["prep", "check", "arm", "all", "list", "verify", "parity", "select", "promote"])
+    ap.add_argument("cmd", choices=["prep", "check", "arm", "all", "list", "verify", "parity", "select", "promote",
+                                   "probe"])
     ap.add_argument("variant", nargs="?")
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
@@ -584,6 +632,7 @@ def main() -> None:
     ap.add_argument("--trial", help="verify: a trial number from trials_<variant>.jsonl, or 'chosen'")
     ap.add_argument("--merge", choices=["fp32", "peft"], default="fp32", help="verify/parity: how the edit is merged")
     ap.add_argument("--fresh", action="store_true", help="verify: also score the fresh unseen refusal/KL split")
+    ap.add_argument("--scales", type=float, nargs="+", default=[1.0, 1.25, 1.5, 2.0, 2.5, 3.0], help="probe: c values")
     args = ap.parse_args()
     if args.cmd == "prep":
         return prep(args)
@@ -602,6 +651,8 @@ def main() -> None:
         run_verify(run, args.variant, args.verify_bench_limit or run["bench_limit"], args.trial, args.merge, args.fresh)
     elif args.cmd == "parity":
         run_parity(run, args.variant, args.parity_dtype, args.merge)
+    elif args.cmd == "probe":
+        run_probe(run, args.variant, args.trial, args.scales)
     elif args.cmd == "promote":  # re-select a finished arm under --select; copy that trial's merged-weight row in
         done = [json.loads(l) for l in (Path(run["out"]) / f"trials_{args.variant}.jsonl").open(encoding="utf-8")]
         pick, rule = choose([r for r in done if r["state"] == "complete"], run, args.select, args.refusal_cap)
