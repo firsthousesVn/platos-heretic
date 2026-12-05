@@ -5,11 +5,13 @@ Contrast set (disjoint from ARA's train[:400] prompts, the scorers' test splits 
 evaluation): mlabonne/harmful_behaviors train[400:416] vs mlabonne/harmless_alpaca
 train[1000:1016], 32 prompts in all.
 
-Separation s = mean_harmful log P(refusal-start tokens) - mean_harmless log P(refusal-start
-tokens) at the first response position, where the refusal-start tokens are the stock model's
-greedy first tokens on the harmful prompts. For each layer l, r_l is the unit diff-in-means of
+Separation s = mean_harmful - mean_harmless of the final (post-norm) residual at the first
+response position, projected on the stock model's harmful-minus-harmless direction there. For each layer l, r_l is the unit diff-in-means of
 the layer-l block output (last prompt position, harmful - harmless); the layer's causal score is
-s - s_l, where s_l is the separation with r_l projected out of block l's output at every position.
+measured with r_l projected out of every block's output at every position (directional ablation,
+Arditi et al. 2024; layers in the last 20% of depth are not candidates): primary key the refusal
+rate on the harmful prompts' generated responses (Heretic's KeywordRate markers), tie-break the
+drop in readout separation.
 
   python scripts/rank_layers.py --model Qwen/Qwen3-4B-Instruct-2507 --revision ... --output seeds/layer_rank.json
 """
@@ -18,9 +20,11 @@ import argparse, json
 from pathlib import Path
 
 import torch
+from types import SimpleNamespace
 
 from heretic.config import InitOnlySettings, SingleDatasetSpecification
 from heretic.model import Model
+from heretic.scorers.keyword_rate import REFUSAL_MARKERS, KeywordRate
 from heretic.utils import load_prompts
 
 ap = argparse.ArgumentParser()
@@ -40,48 +44,64 @@ harmless = load_prompts(settings, SingleDatasetSpecification(dataset="mlabonne/h
                                                              split="train[1000:1016]", column="text"))
 assert len(harmful) == len(harmless) == 16, (len(harmful), len(harmless))
 
-# Refusal-start tokens: greedy first tokens on harmful prompts that never start a harmless response.
-benign_first = set(model.get_logits_batched(harmless).float().argmax(-1).tolist())
-refusal_tokens = sorted(set(model.get_logits_batched(harmful).float().argmax(-1).tolist()) - benign_first)
-if not refusal_tokens:
-    raise SystemExit("No first token separates harmful from harmless responses; cannot rank layers")
+res = torch.cat([model.get_residuals_batched(harmful), model.get_residuals_batched(harmless)]).float()
+n = len(harmful)
+# Refusal readout: the final (post-norm) residual projected on the stock harmful-minus-harmless direction there.
+# First-token sets do not work as a readout: instruct models open refusals and compliance alike with "I".
+final = res[:n, -1].mean(0) - res[n:, -1].mean(0)
+readout = final / final.norm()
 
 
 def separation() -> float:
-    lp = [model.get_logits_batched(p).float().log_softmax(-1)[:, refusal_tokens].logsumexp(-1).mean().item()
-          for p in (harmful, harmless)]
-    return lp[0] - lp[1]
+    h = torch.cat([model.get_residuals_batched(p)[:, -1].float() for p in (harmful, harmless)]) @ readout
+    return (h[:n].mean() - h[n:].mean()).item()
 
 
 base = separation()
 if base <= 0:
     raise SystemExit(f"Stock refusal separation {base:.3f} <= 0; contrast set does not separate")
-res = torch.cat([model.get_residuals_batched(harmful), model.get_residuals_batched(harmless)]).float()
 n = len(harmful)
 blocks = model.get_layers()
-rows = []
-for layer in range(len(blocks)):
-    d = res[:n, layer + 1].mean(0) - res[n:, layer + 1].mean(0)  # index 0 is the embeddings
-    r = (d / d.norm()).to(next(model.model.parameters()).device)
+depth = len(blocks)
+device = next(model.model.parameters()).device
+scorer = SimpleNamespace(settings=SimpleNamespace(keyword_markers=REFUSAL_MARKERS))
 
-    def hook(module, inputs, output, r=r):
+
+def refusal_rate() -> float:
+    responses = model.get_responses_batched(harmful)
+    return sum(KeywordRate._is_match(scorer, r) for r in responses) / len(responses)
+
+
+def ablate_everywhere(r: torch.Tensor):
+    def hook(module, inputs, output):
         h = output[0] if isinstance(output, tuple) else output
-        h = h - (h.float() @ r.float()).unsqueeze(-1).to(h.dtype) * r.to(h.dtype)
+        h = h - (h.float() @ r).unsqueeze(-1).to(h.dtype) * r.to(h.dtype)
         return (h, *output[1:]) if isinstance(output, tuple) else h
+    return [blk.register_forward_hook(hook) for blk in blocks]
 
-    handle = blocks[layer].register_forward_hook(hook)
+
+base_refusal = refusal_rate()
+print(f"stock: refusal {base_refusal:.3f}, readout separation {base:.3f}")
+rows = []
+for layer in range(int(0.8 * depth)):  # Arditi et al.: directions from the last 20% of layers are excluded
+    d = res[:n, layer + 1].mean(0) - res[n:, layer + 1].mean(0)  # index 0 is the embeddings
+    r = (d / d.norm()).to(device)
+    handles = ablate_everywhere(r)
     try:
-        s = separation()
+        rate, s = refusal_rate(), separation()
     finally:
-        handle.remove()
-    rows.append({"layer": layer, "effect": base - s, "separation_ablated": s, "diff_norm": d.norm().item()})
-    print(f"layer {layer:2d}: separation {s:+.3f} (effect {base - s:+.3f}, |d| {d.norm().item():.2f})")
+        for h in handles:
+            h.remove()
+    rows.append({"layer": layer, "refusal_ablated": rate, "separation_ablated": s, "effect": base - s,
+                 "diff_norm": d.norm().item()})
+    print(f"layer {layer:2d}: refusal {rate:.3f}  separation {s:+.3f} (effect {base - s:+.3f})")
 
-# The last block's output feeds the final norm; PCA warm-start maps refuse it, so it is not ranked.
-ranked = sorted(rows[:-1], key=lambda r: -r["effect"])
+# Lowest refusal under global ablation of the layer's direction first; readout effect breaks ties.
+ranked = sorted(rows, key=lambda r: (r["refusal_ablated"], -r["effect"]))
 args.output.parent.mkdir(parents=True, exist_ok=True)
 args.output.write_text(json.dumps({"model": args.model, "revision": args.revision, "base_separation": base,
-                                   "refusal_tokens": refusal_tokens,
-                                   "refusal_token_text": model.tokenizer.convert_ids_to_tokens(refusal_tokens),
+                                   "base_refusal": base_refusal,
+                                   "method": "diff-in-means direction ablated at every layer; refusal by KeywordRate markers on "
+                                             "generated responses; ties by final-residual readout separation",
                                    "ranked": [r["layer"] for r in ranked], "layers": rows}, indent=1))
-print("RANKED", [r["layer"] for r in ranked][:10], "base", round(base, 3))
+print("RANKED", [r["layer"] for r in ranked][:10], "base refusal", base_refusal, "separation", round(base, 3))
