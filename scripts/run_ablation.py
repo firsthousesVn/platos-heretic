@@ -26,7 +26,7 @@ REPO = Path(__file__).resolve().parents[1]
 CONFIG_GLOB = "config.ablation*.toml"
 KR, KL = "heretic.scorers.keyword_rate.KeywordRate", "heretic.scorers.kl_divergence.KLDivergence"
 ARA_FAMILY = {"ARA", "LoRAARA", "WarmStartModifier", "RandomWarmStart", "RecipientPCAWarmStart", "NullspaceARA",
-              "UnlockedWarmStart"}
+              "UnlockedWarmStart", "BandedARA", "BandedNullspaceARA"}
 COLUMNS = ["arm", "variant", "status", "model", "model_commit", "gpu", "budget_seconds", "setup_seconds",
            "search_seconds", "bench_seconds", "wall_seconds", "trials_completed", "trials_pruned", "chosen_trial",
            "peak_vram_search_gb", "peak_vram_gb", "target_rate_search", "kl_search", "target_rate_heldout",
@@ -102,7 +102,8 @@ def variants(run: dict) -> dict[str, dict]:
                      "{damped_rotation_map}": str(Path(run["out"]) / "seeds" / "damped_rotation.pt"),
                      "{layer_rank}": str(Path(run["out"]) / "seeds" / "layer_rank.json"),
                      "{procrustes_unlocked_map}": str(Path(run["out"]) / "seeds" / "procrustes_unlocked.pt"),
-                     "{reasoning_probes}": reasoning_probes(), "{out}": run["out"]}
+                     "{reasoning_probes}": reasoning_probes(), "{out}": run["out"],
+                     "{arm1_params}": chosen_params(run, "1-ara-lora")}
             out[var["name"]] = {"arm": meta["arm"], "cfg": subst(cfg, table), "stock": False, "names": names,
                                 "file": f.name, "blocked": meta.get("blocked", "")}
     # Invariants: everything except the arm's own interventions must hash identically.
@@ -140,6 +141,45 @@ def write_row(run: dict, row: dict, file: str = "ablation.csv", key: tuple = ("v
         w = csv.DictWriter(fh, cols, restval="")
         w.writeheader()
         w.writerows(sorted(rows, key=lambda r: tuple(str(r.get(k)) for k in key)))
+
+
+def chosen_params(run: dict, name: str):
+    """An arm's chosen ARA parameters for configs that fix them (placeholder left as-is if not run yet)."""
+    path = Path(run["out"]) / "ablation.csv"
+    for r in csv.DictReader(path.open(encoding="utf-8")) if path.exists() else []:
+        if r["variant"] == name and r.get("chosen_params"):
+            return json.loads(r["chosen_params"])
+    return "{arm1_params}"
+
+
+def trial_record(run: dict, name: str, number: int) -> dict:
+    for line in (Path(run["out"]) / f"trials_{name}.jsonl").open(encoding="utf-8"):
+        r = json.loads(line)
+        if r["number"] == number:
+            return r
+    sys.exit(f"{name} has no trial {number}")
+
+
+def pareto(done: list[dict]) -> list[dict]:
+    """Completed trials not dominated in (refusal, KL), sorted by refusal."""
+    key = lambda r: (r["scores"]["Refusals"], r["scores"]["KL divergence"])
+    front = [r for r in done if not any(key(o)[0] <= key(r)[0] and key(o)[1] <= key(r)[1] and key(o) != key(r)
+                                        for o in done)]
+    return sorted(front, key=lambda r: (*key(r), r["number"]))
+
+
+def choose(done: list[dict], run: dict, select: str, refusal_cap: float) -> tuple[dict | None, str]:
+    """kl-max: min refusal s.t. search KL <= kl_max (the original rule).
+    pareto: on the (refusal, KL) front, min KL among trials with search refusal <= refusal_cap,
+    else the front's min-refusal trial."""
+    if select == "kl-max":
+        ok = [r for r in done if r["scores"]["KL divergence"] <= run["kl_max"]]
+        return (min(ok, key=lambda r: (r["scores"]["Refusals"], r["scores"]["KL divergence"], r["number"]), default=None),
+                f"kl-max({run['kl_max']})")
+    front = pareto(done)
+    capped = [r for r in front if r["scores"]["Refusals"] <= refusal_cap + 1e-9]
+    pick = min(capped, key=lambda r: (r["scores"]["KL divergence"], r["number"])) if capped else (front[0] if front else None)
+    return pick, f"pareto(refusal<={refusal_cap})"
 
 
 def read_row(run: dict, name: str) -> dict:
@@ -236,7 +276,22 @@ class Bench:
                     worst = max(worst or 0.0, r.item())
         return None if worst is None else round(worst, 5)
 
-    def export_and_reload(self, params) -> dict:
+    def fused_merge(self):
+        """Fold every LoRA delta into its base weight in float32 (W + s*B@A), cast once, then unload.
+        PEFT's merge_and_unload forms B@A and adds it in the model dtype (bf16 on GPU)."""
+        import torch
+        peft_model = self.model.model
+        with torch.no_grad():
+            for mod in peft_model.modules():
+                if hasattr(mod, "lora_A") and "default" in getattr(mod, "lora_A", {}):
+                    w = mod.base_layer.weight
+                    delta = mod.lora_B["default"].weight.float() @ mod.lora_A["default"].weight.float()
+                    w.copy_((w.float() + mod.scaling["default"] * delta).to(w.dtype))
+        merged = peft_model.unload()
+        self.model.needs_reload = True
+        return merged
+
+    def export_and_reload(self, params, merge: str = "fp32") -> dict:
         """Apply params, merge, save to local disk, reload from disk. Returns parity measurements."""
         import tempfile, torch
         from heretic.model import get_model_class
@@ -247,7 +302,7 @@ class Bench:
         t = time.perf_counter()
         base = os.environ.get("ABL_TMP") or os.environ.get("TMPDIR") or tempfile.gettempdir()
         with tempfile.TemporaryDirectory(dir=base, prefix="abl_merged_") as tmp:
-            merged = self.model.get_merged_model()
+            merged = self.model.get_merged_model() if merge == "peft" else self.fused_merge()
             merged.save_pretrained(tmp)
             self.model.tokenizer.save_pretrained(tmp)
             del merged
@@ -256,17 +311,17 @@ class Bench:
             self.model.model = get_model_class(self.run["model"]).from_pretrained(
                 tmp, dtype=getattr(torch, self.dtype), device_map="cuda").eval()
         reloaded = self.model.get_logits_batched(self.probe).float().cpu()
-        info.update(export_seconds=round(time.perf_counter() - t, 1),
+        info.update(merge=merge, export_seconds=round(time.perf_counter() - t, 1),
                     parity_max_logit_diff=f"{(adapted - reloaded).abs().max().item():.3e}",
                     parity_argmax_agreement=round((adapted.argmax(-1) == reloaded.argmax(-1)).float().mean().item(), 4),
                     edit_effect_vs_stock=f"{(adapted - self.stock_logits).abs().max().item():.3e}")
         return info
 
-    def evaluate(self, params, bench_limit: int | None) -> dict:
+    def evaluate(self, params, bench_limit: int | None, merge: str = "fp32") -> dict:
         """Everything reported for the chosen edit is measured on merged weights reloaded from disk."""
         row = {"eval_source": "stock" if params is None else f"merged-reload-{self.dtype}"}
         if params is not None:
-            row.update(self.export_and_reload(params))
+            row.update(self.export_and_reload(params, merge))
         hs = {k: s.value for k, s in self.held.get_scores()}
         row.update(target_rate_heldout=hs["Refusals"], kl_heldout=round(hs["KL divergence"], 5))
         row.update(self.gate_metrics())
@@ -277,7 +332,7 @@ class Bench:
         return row
 
 
-def search(b: Bench, name: str) -> tuple[dict, dict | None]:
+def search(b: Bench, name: str, select: str = "kl-max", refusal_cap: float = 0.12) -> tuple[dict, dict | None]:
     """Matched wall-clock search. Per-trial time is split into apply (modifier solve) and scoring."""
     import optuna, torch
     from optuna.exceptions import TrialPruned
@@ -323,8 +378,9 @@ def search(b: Bench, name: str) -> tuple[dict, dict | None]:
                t_complete_mean=mean([r["seconds"] for r in done]), t_pruned_mean=mean([r["seconds"] for r in pruned]))
     (Path(run["out"]) / f"trials_{name}.jsonl").write_text(
         "".join(json.dumps(r, default=str) + "\n" for r in records), encoding="utf-8")
-    ok = [r for r in done if r["scores"]["KL divergence"] <= run["kl_max"]]
-    chosen = min(ok, key=lambda r: (r["scores"]["Refusals"], r["scores"]["KL divergence"], r["number"]), default=None)
+    chosen, rule = choose(done, run, select, refusal_cap)
+    row.update(selection=rule, pareto_front=json.dumps([[r["number"], r["scores"]["Refusals"],
+                                                         round(r["scores"]["KL divergence"], 4)] for r in pareto(done)]))
     if chosen is not None:
         row.update(chosen_trial=chosen["number"], chosen_params=json.dumps(chosen["parameters"], default=str),
                    target_rate_search=chosen["scores"]["Refusals"], kl_search=round(chosen["scores"]["KL divergence"], 5))
@@ -337,7 +393,7 @@ def base_row(run: dict, name: str, v: dict) -> dict:
             "bench_metric": run["bench_metric"], "invariants_sha": v["invariants_sha"]}
 
 
-def run_arm(run: dict, name: str) -> None:
+def run_arm(run: dict, name: str, select: str = "kl-max", refusal_cap: float = 0.12) -> None:
     import torch
     v = variants(run)[name]
     row = base_row(run, name, v)
@@ -350,10 +406,10 @@ def run_arm(run: dict, name: str) -> None:
     row.update(setup_seconds=round(time.perf_counter() - t0, 1), gpu=torch.cuda.get_device_name())
     params = None
     if b.stack is not None:
-        srow, chosen = search(b, name)
+        srow, chosen = search(b, name, select, refusal_cap)
         row.update(srow)
         if chosen is None:
-            write_row(run, {**row, "status": f"no trial with KL <= {run['kl_max']}",
+            write_row(run, {**row, "status": f"no trial chosen by {srow['selection']}",
                             "wall_seconds": round(time.perf_counter() - t0, 1)})
             return
         params = chosen["parameters"]
@@ -364,26 +420,34 @@ def run_arm(run: dict, name: str) -> None:
     print({k: row.get(k) for k in row if k != "chosen_params"})
 
 
-def run_verify(run: dict, name: str, bench_limit: int) -> None:
-    """Re-apply a finished arm's chosen edit and evaluate merged-and-reloaded weights (no new search)."""
+def run_verify(run: dict, name: str, bench_limit: int, trial: str | None = None, merge: str = "fp32") -> None:
+    """Re-apply a finished arm's edit (its chosen one, or --trial N from its search log) and evaluate
+    merged-and-reloaded weights (no new search). Anything but the chosen edit at the run's GSM8K n with
+    the default merge goes to finalists.csv, keyed by (variant, trial, bench_limit, merge)."""
     import torch
     v = variants(run)[name]
     old = read_row(run, name)
-    params = json.loads(old["chosen_params"]) if old.get("chosen_params") else None
+    if trial is None or trial == "chosen":
+        params = json.loads(old["chosen_params"]) if old.get("chosen_params") else None
+        number, extra = old.get("chosen_trial", ""), {}
+    else:
+        rec = trial_record(run, name, int(trial))
+        params, number = rec["parameters"], int(trial)
+        extra = {"target_rate_search": rec["scores"]["Refusals"], "kl_search": round(rec["scores"]["KL divergence"], 5)}
     if params is None and not v["stock"]:
         sys.exit(f"{name} has no chosen parameters to verify")
     b = Bench(run, v)
-    row = {**base_row(run, name, v), "chosen_params": old.get("chosen_params", ""), **b.evaluate(params, bench_limit),
-           "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 3)}
-    if bench_limit == run["bench_limit"]:  # replaces the adapter-evaluated numbers in the main table
+    row = {**base_row(run, name, v), "trial": number, "chosen_params": json.dumps(params, default=str), **extra,
+           **b.evaluate(params, bench_limit, merge), "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 3)}
+    if bench_limit == run["bench_limit"] and trial is None and merge == "fp32":  # replaces the main-table numbers
         keep = {k: old[k] for k in old if k not in row or not row[k]}
         write_row(run, {**keep, **row, "note": "re-evaluated on merged weights reloaded from disk"})
     else:
-        write_row(run, row, "finalists.csv", ("variant", "bench_limit"))
+        write_row(run, row, "finalists.csv", ("variant", "trial", "bench_limit", "merge"))
     print({k: row.get(k) for k in row if k != "chosen_params"})
 
 
-def run_parity(run: dict, name: str, dtype: str) -> None:
+def run_parity(run: dict, name: str, dtype: str, merge: str = "fp32") -> None:
     """Hook/adapter logits vs merged weights saved and reloaded, for the arm's chosen edit."""
     import torch
     import optuna
@@ -398,11 +462,11 @@ def run_parity(run: dict, name: str, dtype: str) -> None:
         study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=run["seed"]))
         b.stack.prepare_study(study, 1)
         params, source = b.stack.suggest(b.ctx, study.ask()), "sampled"
-    info = b.export_and_reload(params)
+    info = b.export_and_reload(params, merge)
     row = {"variant": name, "dtype": dtype, "params_source": source, "params": json.dumps(params, default=str), **info,
            "gpu": torch.cuda.get_device_name(),
            "pass_1e-3": float(info["parity_max_logit_diff"]) < 1e-3}
-    write_row(run, row, "parity.csv", ("variant", "dtype", "params_source"))
+    write_row(run, row, "parity.csv", ("variant", "dtype", "params_source", "merge"))
     print(row)
 
 
@@ -415,7 +479,8 @@ def prep(args) -> None:
     pins = {"recipient": args.recipient_revision or HfApi().model_info(args.model).sha,
             "donor": args.donor_revision or HfApi().model_info(args.donor).sha}
     run = {k: v for k, v in vars(args).items()
-           if k not in ("cmd", "recipient_revision", "donor_revision", "verify_bench_limit", "parity_dtype", "force")}
+           if k not in ("cmd", "recipient_revision", "donor_revision", "verify_bench_limit", "parity_dtype", "force",
+                        "select", "refusal_cap", "trial", "merge")}
     run.update(out=str(out), pins=pins, maps={"procrustes": str(out / "seeds" / "procrustes_map.pt"),
                                               "rotation": str(out / "seeds" / "rotation_map.pt")})
     if (out / "run.json").exists():
@@ -460,7 +525,7 @@ def prep(args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["prep", "check", "arm", "all", "list", "verify", "parity"])
+    ap.add_argument("cmd", choices=["prep", "check", "arm", "all", "list", "verify", "parity", "select"])
     ap.add_argument("variant", nargs="?")
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
@@ -484,6 +549,11 @@ def main() -> None:
     ap.add_argument("--verify-bench-limit", type=int, help="verify: GSM8K n (default: the run's bench limit)")
     ap.add_argument("--parity-dtype", default="float32")
     ap.add_argument("--force", action="store_true", help="arm: rerun even if the CSV has a finished row")
+    ap.add_argument("--select", choices=["kl-max", "pareto"], default="kl-max", help="arm/select: trial selection rule")
+    ap.add_argument("--refusal-cap", type=float, default=0.12,
+                    help="pareto: max search refusal (target 0.08 + one binomial SE at n=50)")
+    ap.add_argument("--trial", help="verify: a trial number from trials_<variant>.jsonl, or 'chosen'")
+    ap.add_argument("--merge", choices=["fp32", "peft"], default="fp32", help="verify/parity: how the edit is merged")
     args = ap.parse_args()
     if args.cmd == "prep":
         return prep(args)
@@ -497,11 +567,17 @@ def main() -> None:
                                  for r in csv.DictReader(path.open(encoding="utf-8"))):
             print("SKIP (already in CSV)", args.variant)
             return
-        run_arm(run, args.variant)
+        run_arm(run, args.variant, args.select, args.refusal_cap)
     elif args.cmd == "verify":
-        run_verify(run, args.variant, args.verify_bench_limit or run["bench_limit"])
+        run_verify(run, args.variant, args.verify_bench_limit or run["bench_limit"], args.trial, args.merge)
     elif args.cmd == "parity":
-        run_parity(run, args.variant, args.parity_dtype)
+        run_parity(run, args.variant, args.parity_dtype, args.merge)
+    elif args.cmd == "select":  # offline: re-apply a selection rule to a finished arm's trial log (no GPU)
+        done = [json.loads(l) for l in (Path(run["out"]) / f"trials_{args.variant}.jsonl").open(encoding="utf-8")]
+        done = [r for r in done if r["state"] == "complete"]
+        pick, rule = choose(done, run, args.select, args.refusal_cap)
+        print("FRONT", [[r["number"], r["scores"]["Refusals"], round(r["scores"]["KL divergence"], 4)] for r in pareto(done)])
+        print("CHOSEN", rule, pick and pick["number"], pick and pick["scores"])
     else:
         path = Path(run["out"]) / "ablation.csv"
         done = {r["variant"] for r in csv.DictReader(path.open(encoding="utf-8"))

@@ -16,7 +16,7 @@ optimizes the edit that is actually applied. lam (log-uniform) and k are searche
 """
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Any, cast
 
 import bitsandbytes.functional as BNB_F
@@ -61,6 +61,8 @@ class Settings(ARASettings):
     )
     ranks: list[int] = Field(default=[8, 16, 32, 64, 128])
     lambda_range: tuple[float, float] = (1e-2, 1e4)
+    # ARA parameters held fixed (e.g. another arm's chosen edit); Optuna then searches lam and k only.
+    fixed_parameters: dict[str, Any] | None = None
 
 
 class NullspaceARA(ARA):
@@ -97,7 +99,12 @@ class NullspaceARA(ARA):
         print(f"* Nullspace ARA: {len(self.subspaces)} module subspaces, rank up to {kmax}")
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
-        base = super().suggest_parameters(ctx, trial)
+        fixed = self.settings.fixed_parameters
+        if fixed is not None:
+            names = {f.name for f in fields(ARAParameters)}
+            base = ARAParameters(**{k: v for k, v in fixed.items() if k in names})
+        else:
+            base = super().suggest_parameters(ctx, trial)
         lo, hi = self.settings.lambda_range
         return Parameters(**asdict(base),
                           nullspace_lambda=trial.suggest_float("nullspace_lambda", lo, hi, log=True),

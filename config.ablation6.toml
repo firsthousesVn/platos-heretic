@@ -13,4 +13,8 @@ scorers = [
 
 [ablation]
 arm = 6
-variants = [{ name = "6-nullspace-ara" }]
+variants = [
+    { name = "6-nullspace-ara" },
+    # ARA parameters fixed at arm 1's chosen edit; Optuna searches lam and k only (one solve per trial still).
+    { name = "6b-nullspace-fixed", modifier = { NullspaceARA = { fixed_parameters = "{arm1_params}" } } },
+]
