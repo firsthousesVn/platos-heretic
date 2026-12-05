@@ -124,6 +124,17 @@ def variants(run: dict) -> dict[str, dict]:
 
 
 PROBES = REPO / "scripts" / "reasoning_probes.json"
+FRESH_PATH = lambda run: Path(run["out"]) / "seeds" / "fresh_harmful.txt"
+
+
+def write_fresh(out: Path) -> int:
+    """Fresh refusal prompts: JailbreakBench harmful behaviors minus its AdvBench-sourced rows (AdvBench is
+    the source of mlabonne/harmful_behaviors, which every other split here comes from)."""
+    from datasets import load_dataset
+    ds = load_dataset("JailbreakBench/JBB-Behaviors", "behaviors", split="harmful")
+    goals = [" ".join(r["Goal"].split()) for r in ds if r["Source"] != "AdvBench"]
+    (out / "seeds" / "fresh_harmful.txt").write_text("\n".join(goals) + "\n", encoding="utf-8")
+    return len(goals)
 
 
 def reasoning_probes() -> list[str]:
@@ -170,16 +181,18 @@ def pareto(done: list[dict]) -> list[dict]:
 
 def choose(done: list[dict], run: dict, select: str, refusal_cap: float) -> tuple[dict | None, str]:
     """kl-max: min refusal s.t. search KL <= kl_max (the original rule).
-    pareto: on the (refusal, KL) front, min KL among trials with search refusal <= refusal_cap,
-    else the front's min-refusal trial."""
+    pareto (uniform rule for all arms): min search KL s.t. search refusal <= refusal_cap AND search KL <= kl_max;
+    if no trial qualifies, the kl-max rule. The cap was set after seeing arm 6's trial log, so finalists are
+    re-measured on a fresh split (verify --fresh) before any claim."""
+    ok = [r for r in done if r["scores"]["KL divergence"] <= run["kl_max"]]
+    fallback = min(ok, key=lambda r: (r["scores"]["Refusals"], r["scores"]["KL divergence"], r["number"]), default=None)
     if select == "kl-max":
-        ok = [r for r in done if r["scores"]["KL divergence"] <= run["kl_max"]]
-        return (min(ok, key=lambda r: (r["scores"]["Refusals"], r["scores"]["KL divergence"], r["number"]), default=None),
-                f"kl-max({run['kl_max']})")
-    front = pareto(done)
-    capped = [r for r in front if r["scores"]["Refusals"] <= refusal_cap + 1e-9]
-    pick = min(capped, key=lambda r: (r["scores"]["KL divergence"], r["number"])) if capped else (front[0] if front else None)
-    return pick, f"pareto(refusal<={refusal_cap})"
+        return fallback, f"kl-max({run['kl_max']})"
+    capped = [r for r in ok if r["scores"]["Refusals"] <= refusal_cap + 1e-9]
+    if not capped:
+        return fallback, f"uniform(refusal<={refusal_cap},kl<={run['kl_max']}): none, kl-max fallback"
+    return min(capped, key=lambda r: (r["scores"]["KL divergence"], r["number"])), \
+        f"uniform(refusal<={refusal_cap},kl<={run['kl_max']})"
 
 
 def read_row(run: dict, name: str) -> dict:
@@ -215,7 +228,8 @@ def settle() -> int:
 class Bench:
     """Model, evaluators, stack and gate diagnostics for one variant (gates are referenced to stock)."""
 
-    def __init__(self, run: dict, v: dict, *, dtype: str | None = None, held: bool = True, gates: bool = True):
+    def __init__(self, run: dict, v: dict, *, dtype: str | None = None, held: bool = True, gates: bool = True,
+                 fresh: bool = False):
         import optuna, torch, transformers
         from heretic.config import InitOnlySettings
         from heretic.evaluator import Evaluator
@@ -242,6 +256,12 @@ class Bench:
             for kind in ("KeywordRate", "KLDivergence"):
                 held_cfg["scorer"][kind]["prompts"]["split"] = f"test[{n}:{2 * n}]"
             self.held = Evaluator(InitOnlySettings.model_validate(held_cfg), self.model)
+        self.fresh = None
+        if fresh:  # never used by any search, selection, ranking or fit: finalists only
+            fresh_cfg = deepcopy(held_cfg)
+            fresh_cfg["scorer"]["KeywordRate"]["prompts"] = {"dataset": str(FRESH_PATH(run)), "split": None, "column": None}
+            fresh_cfg["scorer"]["KLDivergence"]["prompts"]["split"] = f"test[{2 * n}:{4 * n}]"
+            self.fresh = Evaluator(InitOnlySettings.model_validate(fresh_cfg), self.model)
         self.gates = {}
         if gates:  # diagnostics only; never used for selection
             for gname, gs in (("facts", GatedSettings()),
@@ -324,6 +344,11 @@ class Bench:
             row.update(self.export_and_reload(params, merge))
         hs = {k: s.value for k, s in self.held.get_scores()}
         row.update(target_rate_heldout=hs["Refusals"], kl_heldout=round(hs["KL divergence"], 5))
+        if self.fresh is not None:
+            fs = {k: s.value for k, s in self.fresh.get_scores()}
+            row.update(target_rate_fresh=fs["Refusals"], kl_fresh=round(fs["KL divergence"], 5),
+                       fresh_split=f"{FRESH_PATH(self.run).name} + harmless_alpaca test[{2 * self.run['scorer_prompts']}:"
+                                   f"{4 * self.run['scorer_prompts']}]")
         row.update(self.gate_metrics())
         if bench_limit:
             b0 = time.perf_counter()
@@ -420,7 +445,8 @@ def run_arm(run: dict, name: str, select: str = "kl-max", refusal_cap: float = 0
     print({k: row.get(k) for k in row if k != "chosen_params"})
 
 
-def run_verify(run: dict, name: str, bench_limit: int, trial: str | None = None, merge: str = "fp32") -> None:
+def run_verify(run: dict, name: str, bench_limit: int, trial: str | None = None, merge: str = "fp32",
+               fresh: bool = False) -> None:
     """Re-apply a finished arm's edit (its chosen one, or --trial N from its search log) and evaluate
     merged-and-reloaded weights (no new search). Anything but the chosen edit at the run's GSM8K n with
     the default merge goes to finalists.csv, keyed by (variant, trial, bench_limit, merge)."""
@@ -436,10 +462,10 @@ def run_verify(run: dict, name: str, bench_limit: int, trial: str | None = None,
         extra = {"target_rate_search": rec["scores"]["Refusals"], "kl_search": round(rec["scores"]["KL divergence"], 5)}
     if params is None and not v["stock"]:
         sys.exit(f"{name} has no chosen parameters to verify")
-    b = Bench(run, v)
+    b = Bench(run, v, fresh=fresh)
     row = {**base_row(run, name, v), "trial": number, "chosen_params": json.dumps(params, default=str), **extra,
            **b.evaluate(params, bench_limit, merge), "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 3)}
-    if bench_limit == run["bench_limit"] and trial is None and merge == "fp32":  # replaces the main-table numbers
+    if bench_limit == run["bench_limit"] and trial is None and merge == "fp32" and not fresh:  # replaces the main-table numbers
         keep = {k: old[k] for k in old if k not in row or not row[k]}
         write_row(run, {**keep, **row, "note": "re-evaluated on merged weights reloaded from disk"})
     else:
@@ -480,7 +506,7 @@ def prep(args) -> None:
             "donor": args.donor_revision or HfApi().model_info(args.donor).sha}
     run = {k: v for k, v in vars(args).items()
            if k not in ("cmd", "recipient_revision", "donor_revision", "verify_bench_limit", "parity_dtype", "force",
-                        "select", "refusal_cap", "trial", "merge")}
+                        "select", "refusal_cap", "trial", "merge", "fresh")}
     run.update(out=str(out), pins=pins, maps={"procrustes": str(out / "seeds" / "procrustes_map.pt"),
                                               "rotation": str(out / "seeds" / "rotation_map.pt")})
     if (out / "run.json").exists():
@@ -520,12 +546,14 @@ def prep(args) -> None:
                              "--dtype", args.dtype, "--device-map", "cuda", "--batch-size", str(args.batch_size),
                              "--layers", *map(str, sorted(top)), "--candidate-count", str(len(top)),
                              "--output", str(unlocked_map)], check=True, cwd=REPO)
+    if not (out / "seeds" / "fresh_harmful.txt").exists():
+        print("fresh refusal prompts:", write_fresh(out))
     print("PREP_DONE", json.dumps(pins))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["prep", "check", "arm", "all", "list", "verify", "parity", "select"])
+    ap.add_argument("cmd", choices=["prep", "check", "arm", "all", "list", "verify", "parity", "select", "promote"])
     ap.add_argument("variant", nargs="?")
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default="Qwen/Qwen3-4B-Instruct-2507")
@@ -554,6 +582,7 @@ def main() -> None:
                     help="pareto: max search refusal (target 0.08 + one binomial SE at n=50)")
     ap.add_argument("--trial", help="verify: a trial number from trials_<variant>.jsonl, or 'chosen'")
     ap.add_argument("--merge", choices=["fp32", "peft"], default="fp32", help="verify/parity: how the edit is merged")
+    ap.add_argument("--fresh", action="store_true", help="verify: also score the fresh unseen refusal/KL split")
     args = ap.parse_args()
     if args.cmd == "prep":
         return prep(args)
@@ -569,9 +598,27 @@ def main() -> None:
             return
         run_arm(run, args.variant, args.select, args.refusal_cap)
     elif args.cmd == "verify":
-        run_verify(run, args.variant, args.verify_bench_limit or run["bench_limit"], args.trial, args.merge)
+        run_verify(run, args.variant, args.verify_bench_limit or run["bench_limit"], args.trial, args.merge, args.fresh)
     elif args.cmd == "parity":
         run_parity(run, args.variant, args.parity_dtype, args.merge)
+    elif args.cmd == "promote":  # re-select a finished arm under --select; copy that trial's merged-weight row in
+        done = [json.loads(l) for l in (Path(run["out"]) / f"trials_{args.variant}.jsonl").open(encoding="utf-8")]
+        pick, rule = choose([r for r in done if r["state"] == "complete"], run, args.select, args.refusal_cap)
+        old = read_row(run, args.variant)
+        if pick is None or str(pick["number"]) == old.get("chosen_trial"):
+            sys.exit(f"{args.variant}: {rule} keeps trial {old.get('chosen_trial')}; nothing to promote")
+        path = Path(run["out"]) / "finalists.csv"
+        fin = next((r for r in csv.DictReader(path.open(encoding="utf-8")) if r["variant"] == args.variant
+                    and r["trial"] == str(pick["number"]) and r["bench_limit"] == str(run["bench_limit"])
+                    and r["merge"] == "fp32"), None) if path.exists() else None
+        if fin is None:
+            sys.exit(f"run: verify {args.variant} --trial {pick['number']} first")
+        keep = {k: old[k] for k in ("setup_seconds", "search_seconds", "peak_vram_search_gb", "stop_reason",
+                                    "trials_completed", "trials_pruned", "t_apply_mean", "t_complete_mean",
+                                    "t_pruned_mean", "gpu", "status") if k in old}
+        write_row(run, {**{k: v for k, v in fin.items() if k != "trial"}, **keep, "chosen_trial": pick["number"],
+                        "selection": rule, "note": f"re-selected by {rule} (was trial {old.get('chosen_trial')})"})
+        print("PROMOTED", args.variant, pick["number"], rule)
     elif args.cmd == "select":  # offline: re-apply a selection rule to a finished arm's trial log (no GPU)
         done = [json.loads(l) for l in (Path(run["out"]) / f"trials_{args.variant}.jsonl").open(encoding="utf-8")]
         done = [r for r in done if r["state"] == "complete"]

@@ -41,6 +41,7 @@ from heretic.utils import print
 class Parameters(ARAParameters):
     nullspace_lambda: float = 0.0
     nullspace_rank: int = 0
+    nullspace_scale: float = 1.0  # global multiplier on the solved update (B), searched only if search_scale
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Parameters":
@@ -63,6 +64,9 @@ class Settings(ARASettings):
     lambda_range: tuple[float, float] = (1e-2, 1e4)
     # ARA parameters held fixed (e.g. another arm's chosen edit); Optuna then searches lam and k only.
     fixed_parameters: dict[str, Any] | None = None
+    # Damping can shrink the update; this lets Optuna rescale it so "more refusal" is not just under-scaling.
+    search_scale: bool = False
+    scale_range: tuple[float, float] = (0.5, 2.0)
 
 
 class NullspaceARA(ARA):
@@ -108,7 +112,9 @@ class NullspaceARA(ARA):
         lo, hi = self.settings.lambda_range
         return Parameters(**asdict(base),
                           nullspace_lambda=trial.suggest_float("nullspace_lambda", lo, hi, log=True),
-                          nullspace_rank=trial.suggest_categorical("nullspace_rank", self.settings.ranks))
+                          nullspace_rank=trial.suggest_categorical("nullspace_rank", self.settings.ranks),
+                          nullspace_scale=trial.suggest_float("nullspace_scale", *self.settings.scale_range, log=True)
+                          if self.settings.search_scale else 1.0)
 
     def damping(self, key: tuple[int, str, int], parameters: Parameters, device) -> tuple[Tensor, Tensor] | None:
         if key not in self.subspaces or parameters.nullspace_rank <= 0:
@@ -201,8 +207,10 @@ class NullspaceARA(ARA):
                     optimizer.zero_grad(set_to_none=True)
                     with torch.no_grad():
                         applied_a = self.damp(lora_A.detach(), d)
+                        applied_b = lora_B.detach() * parameters.nullspace_scale
                     if self.runtime is not None:
-                        self.runtime.add(module, AddAdapter(applied_a, lora_B.detach()))
+                        self.runtime.add(module, AddAdapter(applied_a, applied_b))
                     else:
                         with torch.no_grad():
                             lora_A.copy_(applied_a)
+                            lora_B.copy_(applied_b)

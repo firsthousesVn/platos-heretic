@@ -15,6 +15,7 @@ scorers = [
 arm = 6
 variants = [
     { name = "6-nullspace-ara" },
-    # ARA parameters fixed at arm 1's chosen edit; Optuna searches lam and k only (one solve per trial still).
-    { name = "6b-nullspace-fixed", modifier = { NullspaceARA = { fixed_parameters = "{arm1_params}" } } },
+    # ARA parameters fixed at arm 1's chosen edit; Optuna searches lam, k and a global update scale in [0.5, 2]
+    # (so higher refusal at large lam cannot be mere under-scaling). One ARA solve per trial still.
+    { name = "6b-nullspace-fixed", modifier = { NullspaceARA = { fixed_parameters = "{arm1_params}", search_scale = true } } },
 ]
