@@ -29,4 +29,6 @@ variants = [
     { name = "9-banded-nullspace", modifiers = [{ plugin = "plugins/banded_ara.py:BandedNullspaceARA" }] },
     # Knee sweep: 8a's chosen edit, only overcorrect_relative_weight searched (added after 8a/8c showed the cliff).
     { name = "8d-banded-knee", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", overcorrect_range = [0.90, 1.05] } } },
+    # Fine knee: 8d put the step between 0.997 (refusal 0.14, KL 0.036) and 1.007 (refusal 0, KL 0.57).
+    { name = "8e-banded-knee-fine", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", overcorrect_range = [0.995, 1.010] } } },
 ]
