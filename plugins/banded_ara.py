@@ -153,40 +153,30 @@ class BandedARA(BandMixin, ARA):
         return ScaledParameters(**{k: v for k, v in asdict(base).items() if k != "post_scale"},
                                 post_scale=trial.suggest_float("post_scale", *rng) if rng else 1.0)
 
-    @torch.no_grad()
-    def _scale(self, modules: list, solved: list[tuple[Tensor, Tensor]], c: float) -> None:
-        for m, (a, b) in zip(modules, solved, strict=True):
-            m.lora_A["default"].weight.copy_(a)
-            m.lora_B["default"].weight.copy_(b * c)
-
     def modify_model(self, ctx: Context, parameters) -> None:
         c = getattr(parameters, "post_scale", 1.0)
-        if self.runtime is not None:
-            if c != 1.0:
-                raise ValueError("post_scale is implemented on the LoRA path only")
-            return self.seeded(lambda: ARA.modify_model(self, ctx, parameters))
         key = json.dumps({k: v for k, v in asdict(parameters).items() if k != "post_scale"}, sort_keys=True) \
             + f"|{self.settings.solver_seed}"
-        modules = self.edited_modules(ctx, parameters)
         if getattr(self, "_cache_key", None) != key:
-            self._cache_key, self._cache = None, None
-            self.seeded(lambda: ARA.modify_model(self, ctx, parameters))
-            self._cache = [(m.lora_A["default"].weight.detach().clone(), m.lora_B["default"].weight.detach().clone())
-                           for m in modules]
+            self._cache_key, self._cache = None, []
+            if self.runtime is not None:  # record the solved adapters instead of registering them
+                self.runtime.add = lambda module, edit: self._cache.append((module, edit.a, edit.b))
+                try:
+                    self.seeded(lambda: ARA.modify_model(self, ctx, parameters))
+                finally:
+                    del self.runtime.add
+            else:
+                self.seeded(lambda: ARA.modify_model(self, ctx, parameters))
+                self._cache = [(m, m.lora_A["default"].weight.detach().clone(), m.lora_B["default"].weight.detach().clone())
+                               for m in self.edited_modules(ctx, parameters)]
             self._cache_key = key
-        self._scale(modules, self._cache, c)
-
-
-class NullspaceSettings(nsa.Settings, BandFields):
-    pass
-
-
-class BandedNullspaceARA(BandMixin, nsa.NullspaceARA):
-    settings: NullspaceSettings
-
-    @property
-    def modifier_name(self) -> str:
-        return "Covariance-damped ARA (ranked refusal band)"
+        with torch.no_grad():
+            for module, a, b in self._cache:
+                if self.runtime is not None:
+                    self.runtime.add(module, AddAdapter(a, b * c))
+                else:
+                    module.lora_A["default"].weight.copy_(a)
+                    module.lora_B["default"].weight.copy_(b * c)
 
 
 # ---------------------------------------------------------------------------------------------------------
