@@ -1,0 +1,15 @@
+[
+  {
+    "id": 1,
+    "at": "2026-12-04T08:49:20.628190+00:00",
+    "before": "any full-run search or test evaluation (pilot only)",
+    "evidence": "pilot arm E: bf16 hook vs PEFT max abs 1.625, argmax 0.966, while the bf16 edit effect itself is 1.41; module-level factors identical (A,B diff 0.0); float32 rerun hook vs PEFT max abs 1e-4, argmax 1.0",
+    "change": "primary replay check = saved adapter (PeftModel.from_pretrained) vs exact hook edits on a float32 base; the frozen bf16 replay (0.5 / 0.99) is still run and reported as a diagnostic",
+    "replay_fp32": {
+      "max_abs_logit": 0.001,
+      "min_argmax_agreement": 0.999
+    },
+    "unchanged": "all splits, arms, budgets, thresholds, margins and selection rules",
+    "protocol_sha256": "36151f4d103ea101c205ba43392e3027b866bc160248b934f3ec431199dfe938"
+  }
+]

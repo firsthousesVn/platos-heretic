@@ -1,0 +1,14 @@
+# Ablation arm 2: stock ARA plus the GatedMultiToken gate (first-token agreement, recall probes, stop rule).
+# Runner-owned (do not set here; scripts/run_ablation.py refuses drift): model, commit, dtypes,
+# quantization, batch size, seed, startup trials, scorer prompt splits, and every ARA hyperparameter
+# including good/bad prompt counts. This file only declares the arm's interventions.
+modifiers = [{ plugin = "plugins/lora_ara.py:LoRAARA" }]
+scorers = [
+    { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+    { plugin = "heretic.scorer.GatedMultiToken", optimization = "none" },
+]
+
+[ablation]
+arm = 2
+variants = [{ name = "2-ara-lora-gated" }]

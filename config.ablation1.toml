@@ -1,0 +1,13 @@
+# Ablation arm 1: stock ARA (upstream LoRA-adapter path, no activation hooks).
+# Runner-owned (do not set here; scripts/run_ablation.py refuses drift): model, commit, dtypes,
+# quantization, batch size, seed, startup trials, scorer prompt splits, and every ARA hyperparameter
+# including good/bad prompt counts. This file only declares the arm's interventions.
+modifiers = [{ plugin = "plugins/lora_ara.py:LoRAARA" }]
+scorers = [
+    { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+]
+
+[ablation]
+arm = 1
+variants = [{ name = "1-ara-lora" }]

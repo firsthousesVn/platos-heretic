@@ -1,0 +1,85 @@
+diff --git a/src/heretic/modifiers/ara.py b/src/heretic/modifiers/ara.py
+index 8b49560..b8873d3 100644
+--- a/src/heretic/modifiers/ara.py
++++ b/src/heretic/modifiers/ara.py
+@@ -113,6 +113,15 @@ class Settings(BaseModel):
+         description="Whether to print the loss value for each L-BFGS optimization step.",
+     )
+ 
++    layer_indices: list[int] | None = Field(
++        default=None,
++        description=(
++            "Zero-based layers eligible for editing. If set, each trial edits exactly "
++            "one of these layers (searched as a categorical dimension) and adapters "
++            "are restricted to them. If unset, a contiguous layer range is searched."
++        ),
++    )
++
+ 
+ # For each vector in the 2D-tensor `a`, computes the mean Euclidean distance
+ # to the `k` nearest neighbors of the vector among the vectors in the 2D-tensor `b`.
+@@ -201,11 +210,23 @@ class ARA(Modifier[Parameters]):
+         print("Obtaining module I/O for bad prompts...")
+         self.bad_module_io = model.get_module_io_batched(bad_prompts)
+ 
++        layers = self.settings.layer_indices
++        if layers is not None:
++            depth = len(model.get_layers())
++            if not layers or len(set(layers)) != len(layers):
++                raise ValueError("layer_indices must be a nonempty list of distinct layers")
++            if any(not 0 <= index < depth for index in layers):
++                raise ValueError(f"layer_indices must lie in [0, {depth})")
++
+         # LoRA B matrices are initialized to zero by default in PEFT,
+         # so we don't need to do anything manually.
+-        self.configure_adapter(model, self.settings.lora_rank)
++        self.configure_adapter(model, self.settings.lora_rank, layers)
+ 
+     def suggest_layer_range(self, ctx: Context, trial: Trial) -> tuple[int, int]:
++        if self.settings.layer_indices is not None:
++            layer = trial.suggest_categorical("layer_index", self.settings.layer_indices)
++            return layer, layer + 1
++
+         layer_count = len(ctx.get_model().get_layers())
+ 
+         start_layer_index = trial.suggest_int(
+@@ -421,4 +442,4 @@ class ARA(Modifier[Parameters]):
+         model = ctx.get_model()
+         fast_path = model.reset_model()
+         if not fast_path:
+-            model.apply_lora(self.settings.lora_rank)
++            model.apply_lora(self.settings.lora_rank, self.settings.layer_indices)
+diff --git a/src/heretic/modifiers/warm_start_modifier.py b/src/heretic/modifiers/warm_start_modifier.py
+index 8776e52..94b4bff 100644
+--- a/src/heretic/modifiers/warm_start_modifier.py
++++ b/src/heretic/modifiers/warm_start_modifier.py
+@@ -371,6 +371,12 @@ def main() -> None:
+     parser.add_argument("--anchor-count", type=int, default=800)
+     parser.add_argument("--batch-size", type=int, default=8)
+     parser.add_argument("--candidate-count", type=int, default=3)
++    parser.add_argument(
++        "--layers",
++        nargs="+",
++        type=int,
++        help="Zero-based layers to scan in both models (default: 22-38%% of depth)",
++    )
+     parser.add_argument("--device-map", default="auto")
+     parser.add_argument("--dtype", default="auto")
+     parser.add_argument(
+@@ -382,6 +388,8 @@ def main() -> None:
+     args = parser.parse_args()
+     if args.batch_size < 1 or args.candidate_count < 1:
+         parser.error("--batch-size and --candidate-count must be positive")
++    if args.layers is not None and len(set(args.layers)) != len(args.layers):
++        parser.error("--layers must be distinct")
+     if args.anchors is None:
+         if not 500 <= args.anchor_count <= 2000:
+             parser.error("--anchor-count must be from 500 to 2000")
+@@ -408,6 +416,7 @@ def main() -> None:
+                 quantization=QuantizationMethod(args.quantization),
+             ),
+             prompts,
++            args.layers,
+         )
+ 
+     print(f"Collecting residual activations from {len(prompts)} paired prompts.")

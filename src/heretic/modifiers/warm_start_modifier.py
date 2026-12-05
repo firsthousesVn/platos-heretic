@@ -371,6 +371,12 @@ def main() -> None:
     parser.add_argument("--anchor-count", type=int, default=800)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--candidate-count", type=int, default=3)
+    parser.add_argument(
+        "--layers",
+        nargs="+",
+        type=int,
+        help="Zero-based layers to scan in both models (default: 22-38%% of depth)",
+    )
     parser.add_argument("--device-map", default="auto")
     parser.add_argument("--dtype", default="auto")
     parser.add_argument(
@@ -382,6 +388,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.batch_size < 1 or args.candidate_count < 1:
         parser.error("--batch-size and --candidate-count must be positive")
+    if args.layers is not None and len(set(args.layers)) != len(args.layers):
+        parser.error("--layers must be distinct")
     if args.anchors is None:
         if not 500 <= args.anchor_count <= 2000:
             parser.error("--anchor-count must be from 500 to 2000")
@@ -408,6 +416,7 @@ def main() -> None:
                 quantization=QuantizationMethod(args.quantization),
             ),
             prompts,
+            args.layers,
         )
 
     print(f"Collecting residual activations from {len(prompts)} paired prompts.")

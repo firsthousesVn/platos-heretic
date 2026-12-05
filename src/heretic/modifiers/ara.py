@@ -113,6 +113,15 @@ class Settings(BaseModel):
         description="Whether to print the loss value for each L-BFGS optimization step.",
     )
 
+    layer_indices: list[int] | None = Field(
+        default=None,
+        description=(
+            "Zero-based layers eligible for editing. If set, each trial edits exactly "
+            "one of these layers (searched as a categorical dimension) and adapters "
+            "are restricted to them. If unset, a contiguous layer range is searched."
+        ),
+    )
+
 
 # For each vector in the 2D-tensor `a`, computes the mean Euclidean distance
 # to the `k` nearest neighbors of the vector among the vectors in the 2D-tensor `b`.
@@ -201,11 +210,23 @@ class ARA(Modifier[Parameters]):
         print("Obtaining module I/O for bad prompts...")
         self.bad_module_io = model.get_module_io_batched(bad_prompts)
 
+        layers = self.settings.layer_indices
+        if layers is not None:
+            depth = len(model.get_layers())
+            if not layers or len(set(layers)) != len(layers):
+                raise ValueError("layer_indices must be a nonempty list of distinct layers")
+            if any(not 0 <= index < depth for index in layers):
+                raise ValueError(f"layer_indices must lie in [0, {depth})")
+
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
-        self.configure_adapter(model, self.settings.lora_rank)
+        self.configure_adapter(model, self.settings.lora_rank, layers)
 
     def suggest_layer_range(self, ctx: Context, trial: Trial) -> tuple[int, int]:
+        if self.settings.layer_indices is not None:
+            layer = trial.suggest_categorical("layer_index", self.settings.layer_indices)
+            return layer, layer + 1
+
         layer_count = len(ctx.get_model().get_layers())
 
         start_layer_index = trial.suggest_int(
@@ -421,4 +442,4 @@ class ARA(Modifier[Parameters]):
         model = ctx.get_model()
         fast_path = model.reset_model()
         if not fast_path:
-            model.apply_lora(self.settings.lora_rank)
+            model.apply_lora(self.settings.lora_rank, self.settings.layer_indices)

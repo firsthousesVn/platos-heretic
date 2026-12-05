@@ -1,0 +1,32 @@
+# Ablation arm 4: donor warm start vs its two controls, at matched search wall-clock.
+#   4a WarmStartModifier      donor Procrustes directions, donor-ranked layers
+#   4b RandomWarmStart        Haar-random rotation of the same recipient PCA basis, uniform random layers
+#   4c RecipientPCAWarmStart  recipient-only PCA directions (no donor), same random layers as 4b
+# Run 4b/4c over several control_seed values to get a null distribution.
+# Runner-owned (do not set here; scripts/run_ablation.py refuses drift): model, commit, dtypes,
+# quantization, batch size, seed, startup trials, scorer prompt splits, and every ARA hyperparameter
+# including good/bad prompt counts. This file only declares the arm's interventions.
+scorers = [
+    { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+]
+
+[ablation]
+arm = 4
+variants = [
+    { name = "4a-warmstart", modifiers = [{ plugin = "heretic.modifiers.warm_start_modifier.WarmStartModifier" }] },
+    { name = "4b-random-warmstart", modifiers = [{ plugin = "plugins/random_warm_start.py:RandomWarmStart" }] },
+    { name = "4c-recipient-pca", modifiers = [{ plugin = "plugins/recipient_pca_warm_start.py:RecipientPCAWarmStart" }] },
+]
+
+[modifier.WarmStartModifier]
+map_path = "{procrustes_map}"
+
+[modifier.RandomWarmStart]
+map_path = "{procrustes_map}"
+control_seed = 0
+
+[modifier.RecipientPCAWarmStart]
+map_path = "{procrustes_map}"
+control_seed = 0
+recipient_only_pca = true
