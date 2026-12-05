@@ -1,5 +1,8 @@
-# Ablation arm 5: damped SubspaceRotation alone, and stacked before ARA on the hook engine.
-# Requires the damped rotation (Optuna-searched alpha); the runner records "blocked" until it exists.
+# Ablation arm 5: damped proper subspace rotation (plugins/damped_rotation.py), alone and stacked before ARA.
+#   5a DampedRotation         donor rotation R^alpha (expm(alpha logm R), polar fallback), det +1;
+#                             Optuna: layer, rank in {8,16,32,64}, alpha in [0,1]
+#   5b DampedRotation + ARA   both on the hook engine; merged once, at export
+# The map (prep) fits Qwen3-4B-Base -> recipient rotations at every other layer in the middle half.
 # Runner-owned (do not set here; scripts/run_ablation.py refuses drift): model, commit, dtypes,
 # quantization, batch size, seed, startup trials, scorer prompt splits, and every ARA hyperparameter
 # including good/bad prompt counts. This file only declares the arm's interventions.
@@ -10,14 +13,13 @@ scorers = [
 
 [ablation]
 arm = 5
-blocked = "damped rotation plugin not wired yet"
 variants = [
-    { name = "5a-rotation", modifiers = [{ plugin = "heretic.modifiers.subspace_rotation.SubspaceRotation" }] },
-    { name = "5b-rotation-ara", modifiers = [
-        { plugin = "heretic.modifiers.subspace_rotation.SubspaceRotation" },
+    { name = "5a-damped-rotation", modifiers = [{ plugin = "plugins/damped_rotation.py:DampedRotation" }] },
+    { name = "5b-damped-rotation-ara", modifiers = [
+        { plugin = "plugins/damped_rotation.py:DampedRotation" },
         { plugin = "heretic.modifiers.ara.ARA" },
     ] },
 ]
 
-[modifier.SubspaceRotation]
-map_path = "{rotation_map}"
+[modifier.DampedRotation]
+map_path = "{damped_rotation_map}"

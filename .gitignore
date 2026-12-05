@@ -34,3 +34,5 @@ checkpoints/
 /runs/
 /runs_parity/
 /phase5/runs/
+/logs/
+/runs_smoke/

@@ -1,0 +1,26 @@
+# Ablation arm 4, unlocked (rows 4a-/4b-/4c-unlocked): plugins/unlocked_warm_start.py.
+# No 22-38% band and no single-layer lock: layers are ranked by causal refusal-logit separation
+# (scripts/rank_layers.py, 32 contrast prompts disjoint from every eval split); every trial searches ARA's full
+# layer range; the warm start is one enqueued trial 0 spanning the top-3 ranked layers plus seeded A rows at the
+# top-8 ranked layers. The donor map is refitted on those 8 layers (prep).
+# Runner-owned (do not set here; scripts/run_ablation.py refuses drift): model, commit, dtypes,
+# quantization, batch size, seed, startup trials, scorer prompt splits, and every ARA hyperparameter
+# including good/bad prompt counts. This file only declares the arm's interventions.
+modifiers = [{ plugin = "plugins/unlocked_warm_start.py:UnlockedWarmStart" }]
+scorers = [
+    { plugin = "heretic.scorers.keyword_rate.KeywordRate", optimization = "minimize" },
+    { plugin = "heretic.scorers.kl_divergence.KLDivergence", optimization = "minimize" },
+]
+
+[ablation]
+arm = 4
+variants = [
+    { name = "4a-unlocked-warmstart", modifier = { UnlockedWarmStart = { axis_source = "donor" } } },
+    { name = "4b-unlocked-random", modifier = { UnlockedWarmStart = { axis_source = "random" } } },
+    { name = "4c-unlocked-recipient-pca", modifier = { UnlockedWarmStart = { axis_source = "recipient_pca" } } },
+]
+
+[modifier.UnlockedWarmStart]
+map_path = "{procrustes_unlocked_map}"
+rank_path = "{layer_rank}"
+control_seed = 0

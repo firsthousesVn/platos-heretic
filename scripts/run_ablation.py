@@ -26,7 +26,7 @@ REPO = Path(__file__).resolve().parents[1]
 CONFIG_GLOB = "config.ablation*.toml"
 KR, KL = "heretic.scorers.keyword_rate.KeywordRate", "heretic.scorers.kl_divergence.KLDivergence"
 ARA_FAMILY = {"ARA", "LoRAARA", "WarmStartModifier", "RandomWarmStart", "RecipientPCAWarmStart", "NullspaceARA",
-              "UnlockedWarmStart", "UnlockedRandomWarmStart", "UnlockedRecipientPCAWarmStart"}
+              "UnlockedWarmStart"}
 COLUMNS = ["arm", "variant", "status", "model", "model_commit", "gpu", "budget_seconds", "setup_seconds",
            "search_seconds", "bench_seconds", "wall_seconds", "trials_completed", "trials_pruned", "chosen_trial",
            "peak_vram_search_gb", "peak_vram_gb", "target_rate_search", "kl_search", "target_rate_heldout",
@@ -99,6 +99,9 @@ def variants(run: dict) -> dict[str, dict]:
                 if name in ARA_FAMILY:
                     cfg["modifier"][name] = merge(cfg["modifier"].get(name, {}), ara_block)
             table = {"{procrustes_map}": run["maps"]["procrustes"], "{rotation_map}": run["maps"]["rotation"],
+                     "{damped_rotation_map}": str(Path(run["out"]) / "seeds" / "damped_rotation.pt"),
+                     "{layer_rank}": str(Path(run["out"]) / "seeds" / "layer_rank.json"),
+                     "{procrustes_unlocked_map}": str(Path(run["out"]) / "seeds" / "procrustes_unlocked.pt"),
                      "{reasoning_probes}": reasoning_probes(), "{out}": run["out"]}
             out[var["name"]] = {"arm": meta["arm"], "cfg": subst(cfg, table), "stock": False, "names": names,
                                 "file": f.name, "blocked": meta.get("blocked", "")}
@@ -383,12 +386,21 @@ def run_verify(run: dict, name: str, bench_limit: int) -> None:
 def run_parity(run: dict, name: str, dtype: str) -> None:
     """Hook/adapter logits vs merged weights saved and reloaded, for the arm's chosen edit."""
     import torch
+    import optuna
     v = variants(run)[name]
-    old = read_row(run, name)
-    params = json.loads(old["chosen_params"])
+    path = Path(run["out"]) / "ablation.csv"
+    old = next((r for r in csv.DictReader(path.open(encoding="utf-8")) if r["variant"] == name and r.get("chosen_params")),
+               None) if path.exists() else None
     b = Bench(run, v, dtype=dtype, held=False, gates=False)
+    if old is not None:
+        params, source = json.loads(old["chosen_params"]), "chosen"
+    else:  # pre-sweep check: one trial from the arm's own search space, enqueued values included
+        study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=run["seed"]))
+        b.stack.prepare_study(study, 1)
+        params, source = b.stack.suggest(b.ctx, study.ask()), "sampled"
     info = b.export_and_reload(params)
-    row = {"variant": name, "dtype": dtype, **info, "gpu": torch.cuda.get_device_name(),
+    row = {"variant": name, "dtype": dtype, "params_source": source, "params": json.dumps(params, default=str), **info,
+           "gpu": torch.cuda.get_device_name(),
            "pass_1e-3": float(info["parity_max_logit_diff"]) < 1e-3}
     write_row(run, row, "parity.csv", ("variant", "dtype"))
     print(row)
@@ -402,7 +414,8 @@ def prep(args) -> None:
     (out / "seeds").mkdir(parents=True, exist_ok=True)
     pins = {"recipient": args.recipient_revision or HfApi().model_info(args.model).sha,
             "donor": args.donor_revision or HfApi().model_info(args.donor).sha}
-    run = {k: v for k, v in vars(args).items() if k not in ("cmd", "recipient_revision", "donor_revision")}
+    run = {k: v for k, v in vars(args).items()
+           if k not in ("cmd", "recipient_revision", "donor_revision", "verify_bench_limit", "parity_dtype", "force")}
     run.update(out=str(out), pins=pins, maps={"procrustes": str(out / "seeds" / "procrustes_map.pt"),
                                               "rotation": str(out / "seeds" / "rotation_map.pt")})
     if (out / "run.json").exists():
@@ -424,6 +437,24 @@ def prep(args) -> None:
                              "--layers", *map(str, mid_layers(depth)), "--rank", "32", "--device-map", "cuda",
                              "--batch-size", str(args.batch_size), "--output", run["maps"]["rotation"]],
                        check=True, cwd=REPO)
+    damped_map = out / "seeds" / "damped_rotation.pt"  # derived path, not in run.json (older runs stay valid)
+    if not damped_map.exists():
+        subprocess.run([sys.executable, str(REPO / "plugins" / "damped_rotation.py"), args.model, args.donor,
+                        "--recipient-revision", pins["recipient"], "--donor-revision", pins["donor"],
+                        "--layers", *map(str, range(depth // 4, 3 * depth // 4, 2)), "--device-map", "cuda",
+                        "--batch-size", str(args.batch_size), "--output", str(damped_map)], check=True, cwd=REPO)
+    rank_file, unlocked_map = out / "seeds" / "layer_rank.json", out / "seeds" / "procrustes_unlocked.pt"
+    if not rank_file.exists():
+        subprocess.run([sys.executable, str(REPO / "scripts" / "rank_layers.py"), "--model", args.model,
+                        "--revision", pins["recipient"], "--dtype", args.dtype, "--batch-size", str(args.batch_size),
+                        "--output", str(rank_file)], check=True, cwd=REPO)
+    if not unlocked_map.exists():
+        top = json.loads(rank_file.read_text())["ranked"][:8]  # = UnlockedWarmStart.top_layers default
+        subprocess.run(py + ["heretic.modifiers.warm_start_modifier", args.donor, args.model,
+                             "--donor-revision", pins["donor"], "--recipient-revision", pins["recipient"],
+                             "--dtype", args.dtype, "--device-map", "cuda", "--batch-size", str(args.batch_size),
+                             "--layers", *map(str, sorted(top)), "--candidate-count", str(len(top)),
+                             "--output", str(unlocked_map)], check=True, cwd=REPO)
     print("PREP_DONE", json.dumps(pins))
 
 
