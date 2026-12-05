@@ -42,6 +42,11 @@ class BandFields(BaseModel):
     solver_steps: int | None = None      # replaces n_optimization_steps
     solver_max_iter: int | None = None   # replaces max_iter (L-BFGS inner iterations per step)
     solver_lora_rank: int | None = None  # replaces lora_rank
+    # Knee sweep: all ARA parameters fixed (e.g. another arm's chosen edit) except overcorrect_relative_weight,
+    # searched in overcorrect_range. On 4B, 8a/8c trials jump from refusal ~0.12 at KL ~0.02 (overcorrect <= 0.94)
+    # to refusal 0 at KL > 13 (>= 1.03) inside the same band; this locates that knee.
+    fixed_parameters: dict | None = None
+    overcorrect_range: tuple[float, float] | None = None
 
 
 class BandMixin:
@@ -62,6 +67,17 @@ class BandMixin:
         print(f"* Band [{self.band[0]}, {self.band[1]}) of {depth} layers: refusal <= {s.band_fraction} x stock at {hits}; "
               f"solver steps {s.n_optimization_steps} x max_iter {s.max_iter}, lora_rank {s.lora_rank}")
         super().init(ctx)
+
+    def suggest_parameters(self, ctx: Context, trial: Trial):
+        fixed = self.settings.fixed_parameters
+        if fixed is None:
+            return super().suggest_parameters(ctx, trial)
+        params = self.parameters_class(**{k: v for k, v in fixed.items()
+                                          if k in self.parameters_class.__dataclass_fields__})
+        if self.settings.overcorrect_range is not None:
+            params.overcorrect_relative_weight = trial.suggest_float("overcorrect_relative_weight",
+                                                                     *self.settings.overcorrect_range)
+        return params
 
     def suggest_layer_range(self, ctx: Context, trial: Trial) -> tuple[int, int]:
         lo, hi = self.band

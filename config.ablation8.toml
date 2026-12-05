@@ -27,4 +27,6 @@ variants = [
     { name = "8b-banded-ara-2steps", modifier = { BandedARA = { solver_steps = 2 } } },
     { name = "8c-banded-ara-rank16", modifier = { BandedARA = { solver_lora_rank = 16 } } },
     { name = "9-banded-nullspace", modifiers = [{ plugin = "plugins/banded_ara.py:BandedNullspaceARA" }] },
+    # Knee sweep: 8a's chosen edit, only overcorrect_relative_weight searched (added after 8a/8c showed the cliff).
+    { name = "8d-banded-knee", modifier = { BandedARA = { fixed_parameters = "{arm8a_params}", overcorrect_range = [0.90, 1.05] } } },
 ]

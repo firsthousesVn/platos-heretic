@@ -103,7 +103,8 @@ def variants(run: dict) -> dict[str, dict]:
                      "{layer_rank}": str(Path(run["out"]) / "seeds" / "layer_rank.json"),
                      "{procrustes_unlocked_map}": str(Path(run["out"]) / "seeds" / "procrustes_unlocked.pt"),
                      "{reasoning_probes}": reasoning_probes(), "{out}": run["out"],
-                     "{arm1_params}": chosen_params(run, "1-ara-lora")}
+                     "{arm1_params}": chosen_params(run, "1-ara-lora"),
+                     "{arm8a_params}": chosen_params(run, "8a-banded-ara")}
             out[var["name"]] = {"arm": meta["arm"], "cfg": subst(cfg, table), "stock": False, "names": names,
                                 "file": f.name, "blocked": meta.get("blocked", "")}
     # Invariants: everything except the arm's own interventions must hash identically.
@@ -160,7 +161,7 @@ def chosen_params(run: dict, name: str):
     for r in csv.DictReader(path.open(encoding="utf-8")) if path.exists() else []:
         if r["variant"] == name and r.get("chosen_params"):
             return json.loads(r["chosen_params"])
-    return "{arm1_params}"
+    return "{unresolved: %s has no chosen params}" % name
 
 
 def trial_record(run: dict, name: str, number: int) -> dict:
