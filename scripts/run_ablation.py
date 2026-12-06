@@ -485,7 +485,7 @@ def run_arm(run: dict, name: str, select: str = "kl-max", refusal_cap: float = 0
 
 
 def run_verify(run: dict, name: str, bench_limit: int, trial: str | None = None, merge: str = "fp32",
-               fresh: bool = False, extra: list[str] | None = None) -> None:
+               fresh: bool = False, extra_bench: list[str] | None = None) -> None:
     """Re-apply a finished arm's edit (its chosen one, or --trial N from its search log) and evaluate
     merged-and-reloaded weights (no new search). Anything but the chosen edit at the run's GSM8K n with
     the default merge goes to finalists.csv, keyed by (variant, trial, bench_limit, merge)."""
@@ -505,7 +505,7 @@ def run_verify(run: dict, name: str, bench_limit: int, trial: str | None = None,
     row = {**base_row(run, name, v), "trial": number, "chosen_params": json.dumps(params, default=str), **extra,
            **b.evaluate(params, bench_limit, merge), "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 2**30, 3)}
     row.update(b.dump_responses(f"{name}_trial{number}_{merge}"))
-    for task in extra or []:
+    for task in extra_bench or []:
         b0 = time.perf_counter()
         row[f"{task}_score"] = benchmark(b.model, run, None, task)
         row[f"{task}_seconds"] = round(time.perf_counter() - b0, 1)
